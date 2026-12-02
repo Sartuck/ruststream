@@ -3,6 +3,8 @@ name = "ruststream-tauri"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+
 [lib]
 name = "ruststream_tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -11,8 +13,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+async-trait = "0.1"
 ruststream-app = { path = "../crates/ruststream-app" }
+ruststream-core = { path = "../crates/ruststream-core" }
 ruststream-player = { path = "../crates/ruststream-player" }
+ruststream-plugins = { path = "../crates/ruststream-plugins" }
 ruststream-storage = { path = "../crates/ruststream-storage" }
 tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["full"] }
