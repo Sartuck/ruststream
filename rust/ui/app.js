@@ -32,8 +32,12 @@ function notify(msg) {
 }
 
 async function dispatch(event) {
-  if (!invoke) return;
+  if (!invoke) {
+    notify("Tauri IPC unavailable (window.__TAURI__ missing)");
+    return;
+  }
   try {
+    if (event.type === "addRepo") notify("Fetching repository...");
     appState = await invoke("dispatch", { event });
     if (event.type === "loadDetail") showingDetail = true;
     if (event.type === "playEpisode") {
@@ -42,7 +46,9 @@ async function dispatch(event) {
       showingPlayer = true;
     }
     if (event.type === "toggleBookmark") notify("Updated library bookmark");
-    if (event.type === "addRepo") notify("Repository loaded");
+    if (event.type === "addRepo") {
+      notify(`Loaded ${appState.availablePlugins?.length || 0} plugins`);
+    }
     if (event.type === "installPlugin") notify("Plugin installed");
     render();
   } catch (err) {
@@ -174,8 +180,9 @@ function renderSettings() {
   const avail = (appState.availablePlugins || [])
     .map((p) => {
       const installed = (appState.installedPlugins || []).includes(p.internalName);
+      const isCs3 = (p.url || "").toLowerCase().endsWith(".cs3");
       return `<div class="setting-item">
-        <div><strong>${p.name}</strong><small>v${p.version} · ${p.language || "universal"}</small></div>
+        <div><strong>${p.name}</strong> <span class="pill">${isCs3 ? ".cs3" : ".wasm"}</span><small>v${p.version} · ${p.language || "universal"}</small></div>
         ${
           installed
             ? `<button class="btn btn-secondary" onclick='dispatch({type:"uninstallPlugin",internalName:${JSON.stringify(p.internalName)}})'>Uninstall</button>`
@@ -193,10 +200,10 @@ function renderSettings() {
         <div class="setting-item"><div><strong>Playback Engine</strong><small>In-App HTML5 Player + SQLite Resume</small></div><span class="pill">Built-in</span></div>
         <div class="setting-item"><div><strong>Storage</strong><small>SQLite (ruststream.db)</small></div><span class="pill">Ready</span></div>
       </div>
-      <h2 style="margin-top:24px">Add Extension Repository (.wasm)</h2>
+      <h2 style="margin-top:24px">Add Extension Repository (GitHub / repo.json)</h2>
       <div class="search-bar" style="padding:10px 0">
-        <input id="repo-url" class="search-input" placeholder="https://example.com/repo.json" />
-        <button class="btn btn-primary" onclick="const u=document.getElementById('repo-url').value;if(u)dispatch({type:'addRepo',url:u})">Add Repo</button>
+        <input id="repo-url" class="search-input" placeholder="https://github.com/phisher98/cloudstream-extensions-phisher" onkeydown="if(event.key==='Enter'){const u=this.value.trim();if(u)dispatch({type:'addRepo',url:u})}" />
+        <button class="btn btn-primary" onclick="const u=document.getElementById('repo-url').value.trim();if(u)dispatch({type:'addRepo',url:u})">Add Repo</button>
       </div>
       ${avail ? `<div class="settings-group">${avail}</div>` : ""}
       <h2 style="margin-top:24px">Installed Providers</h2>
