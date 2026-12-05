@@ -1,0 +1,20 @@
+[package]
+name = "ruststream-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+ruststream-app = { path = "../ruststream-app" }
+ruststream-core = { path = "../ruststream-core" }
+ruststream-http = { path = "../ruststream-http" }
+ruststream-player = { path = "../ruststream-player" }
+ruststream-plugins = { path = "../ruststream-plugins" }
+ruststream-storage = { path = "../ruststream-storage" }
+slint = "1.9"
+tokio.workspace = true
+
+[build-dependencies]
+slint-build = "1.9"

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 
+pub mod libmpv;
+pub use libmpv::LibmpvBackend;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackState {
@@ -14,6 +17,18 @@ pub struct PlaybackState {
     pub volume: u8,
     pub speed: f32,
     pub active_url: Option<String>,
+    #[serde(default)]
+    pub eof_reached: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub buffering: bool,
+    #[serde(default)]
+    pub buffered_ms: u64,
+    #[serde(default)]
+    pub video_width: u32,
+    #[serde(default)]
+    pub video_height: u32,
 }
 
 impl Default for PlaybackState {
@@ -25,8 +40,21 @@ impl Default for PlaybackState {
             volume: 100,
             speed: 1.0,
             active_url: None,
+            eof_reached: false,
+            last_error: None,
+            buffering: false,
+            buffered_ms: 0,
+            video_width: 0,
+            video_height: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeMode {
+    Fit,
+    Fill,
+    Zoom,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +64,13 @@ pub enum PlayerCommand {
     SeekMs(u64),
     SetSpeed(f32),
     SetVolume(u8),
+    SetResize(ResizeMode),
+    SetSubtitleDelayMs(i64),
+    SetSubtitleFontSize(u16),
+    SetSubtitleMarginY(i32),
+    SetCompressor(bool),
+    CycleAudio,
+    CycleSubtitle,
     Stop,
 }
 
@@ -128,7 +163,14 @@ impl PlayerBackend for ExternalMpvBackend {
             PlayerCommand::Pause => st.is_playing = false,
             PlayerCommand::SeekMs(ms) => st.position_ms = ms,
             PlayerCommand::SetSpeed(s) => st.speed = s,
-            PlayerCommand::SetVolume(v) => st.volume = v.min(100),
+            PlayerCommand::SetVolume(v) => st.volume = v.min(150),
+            PlayerCommand::SetResize(_)
+            | PlayerCommand::SetSubtitleDelayMs(_)
+            | PlayerCommand::SetSubtitleFontSize(_)
+            | PlayerCommand::SetSubtitleMarginY(_)
+            | PlayerCommand::SetCompressor(_)
+            | PlayerCommand::CycleAudio
+            | PlayerCommand::CycleSubtitle => {}
             PlayerCommand::Stop => {
                 st.is_playing = false;
                 st.active_url = None;
@@ -172,7 +214,14 @@ impl PlayerBackend for InMemoryPlayer {
             PlayerCommand::Pause => st.is_playing = false,
             PlayerCommand::SeekMs(ms) => st.position_ms = ms,
             PlayerCommand::SetSpeed(s) => st.speed = s,
-            PlayerCommand::SetVolume(v) => st.volume = v.min(100),
+            PlayerCommand::SetVolume(v) => st.volume = v.min(150),
+            PlayerCommand::SetResize(_)
+            | PlayerCommand::SetSubtitleDelayMs(_)
+            | PlayerCommand::SetSubtitleFontSize(_)
+            | PlayerCommand::SetSubtitleMarginY(_)
+            | PlayerCommand::SetCompressor(_)
+            | PlayerCommand::CycleAudio
+            | PlayerCommand::CycleSubtitle => {}
             PlayerCommand::Stop => {
                 st.is_playing = false;
                 st.active_url = None;

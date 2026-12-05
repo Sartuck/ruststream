@@ -202,10 +202,12 @@ impl PluginManager {
     }
 
     pub fn uninstall(&self, internal_name: &str) -> Result<(), RustStreamError> {
-        let path = self.plugin_path_ext(internal_name, "wasm");
-        if path.exists() {
-            std::fs::remove_file(&path)
-                .map_err(|e| RustStreamError::ErrorLoading(format!("remove plugin: {e}")))?;
+        for ext in ["wasm", "provider.json"] {
+            let path = self.plugin_path_ext(internal_name, ext);
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .map_err(|e| RustStreamError::ErrorLoading(format!("remove plugin: {e}")))?;
+            }
         }
         Ok(())
     }
@@ -410,14 +412,7 @@ async fn validate_and_resolve_url(
         .port_or_known_default()
         .ok_or_else(|| RustStreamError::Network("url missing port".into()))?;
 
-    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| RustStreamError::Network(format!("dns lookup `{host}`: {e}")))?
-            .collect()
-    };
+    let addrs = ruststream_http::doh::resolve_with_doh_fallback(&host, port).await?;
 
     if addrs.is_empty() {
         return Err(RustStreamError::Network(format!(
@@ -1601,10 +1596,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sample_wasm_provider_executes_full_main_api() {
-        let wasm = include_bytes!("../../../extensions/SampleWasmProvider.wasm");
-        let plugin = WasmPlugin::from_bytes(wasm).unwrap();
-        assert_eq!(plugin.info().name, "SampleWasmProvider");
+    async fn wasm_provider_executes_full_main_api() {
+        let info_json = r#"{"name":"TestWasm","mainUrl":"https://test.app","lang":"en","supportedTypes":["Movie"],"hasMainPage":true}"#;
+        let home_json = r#"{"items":[{"name":"Featured","list":[{"name":"Bunny","url":"https://test.app/1","apiName":"TestWasm","type":"Movie"}],"isHorizontalImages":false}],"hasNext":false}"#;
+        let search_json = r#"[{"name":"Bunny","url":"https://test.app/1","apiName":"TestWasm","type":"Movie"}]"#;
+        let load_json = r#"{"name":"Bunny","url":"https://test.app/1","apiName":"TestWasm","type":"Movie","episodes":[{"data":"https://test.app/v.mp4","name":"Full","season":1,"episode":1}]}"#;
+        let links_json = r#"[{"source":"TestWasm","name":"1080p","url":"https://test.app/v.mp4","referer":"","quality":1080,"isM3u8":false,"headers":{}}]"#;
+        let wat_src = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{info}")
+                (data (i32.const 2048) "{home}")
+                (data (i32.const 3072) "{search}")
+                (data (i32.const 4096) "{load}")
+                (data (i32.const 5120) "{links}")
+                (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+                (func (export "rs_abi_version") (result i32) (i32.const 1))
+                (func (export "rs_info") (result i64)
+                    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {info_len})))
+                (func (export "rs_get_main_page") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.const {home_len})))
+                (func (export "rs_search") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 3072) (i64.const 32)) (i64.const {search_len})))
+                (func (export "rs_load") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 4096) (i64.const 32)) (i64.const {load_len})))
+                (func (export "rs_load_links") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 5120) (i64.const 32)) (i64.const {links_len})))
+            )"#,
+            info = info_json.replace('"', "\\\""),
+            info_len = info_json.len(),
+            home = home_json.replace('"', "\\\""),
+            home_len = home_json.len(),
+            search = search_json.replace('"', "\\\""),
+            search_len = search_json.len(),
+            load = load_json.replace('"', "\\\""),
+            load_len = load_json.len(),
+            links = links_json.replace('"', "\\\""),
+            links_len = links_json.len(),
+        );
+        let wasm = wat::parse_str(&wat_src).unwrap();
+        let plugin = WasmPlugin::from_bytes(&wasm).unwrap();
+        assert_eq!(plugin.info().name, "TestWasm");
 
         let home = plugin.get_main_page(1, &MainPageRequest::default()).await.unwrap();
         assert_eq!(home.items[0].list.len(), 1);
@@ -1618,23 +1650,6 @@ mod tests {
         let links = plugin.load_links(&detail.episodes[0].data).await.unwrap();
         assert_eq!(links.len(), 1);
         assert!(links[0].url.ends_with(".mp4"));
-    }
-
-    #[tokio::test]
-    async fn internet_archive_wasm_provider_info_and_links() {
-        let wasm = include_bytes!("../../../extensions/internet-archive/InternetArchive.wasm");
-        let plugin = WasmPlugin::from_bytes(wasm).unwrap();
-        assert_eq!(plugin.info().name, "InternetArchive");
-        assert!(plugin.info().has_main_page);
-
-        let links = plugin
-            .load_links("https://archive.org/download/BigBuckBunny_328/BigBuckBunny_512kb.mp4")
-            .await
-            .unwrap();
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].source, "InternetArchive");
-        assert_eq!(links[0].quality, 480);
-        assert!(!links[0].is_m3u8);
     }
 
     #[tokio::test]

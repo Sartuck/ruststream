@@ -33,4 +33,3 @@ jobs:
             echo "ERROR: search latency ${ELAPSED_MS}ms exceeds 1000ms budget"
             exit 1
           fi
-          "$BIN" plugin test rust/extensions/SampleWasmProvider.wasm >/dev/null

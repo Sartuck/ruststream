@@ -1,0 +1,1033 @@
+import { ScrollView } from "std-widgets.slint";
+
+export struct EpisodeItem {
+    name: string,
+    subtitle: string,
+    data: string,
+}
+
+export struct LinkItem {
+    label: string,
+    index: int,
+}
+
+export global PlayerTheme {
+    in-out property <color> white: #ffffff;
+    in-out property <color> black-overlay: #00000066;
+    in-out property <color> video-ripple: #ffffff80;
+    in-out property <color> video-button-ripple: #ffffff32;
+    in-out property <color> video-progress: #b5b5b566;
+    in-out property <color> color-primary: #3d50fa;
+    in-out property <color> color-primary-orange: #ce8500;
+    in-out property <color> skip-op-transparent: #1212124d;
+    in-out property <color> primary-black-bg: #111111;
+    in-out property <color> meta-line: #ffffffb3;
+    in-out property <color> meta-overview: #ffffffe6;
+    in-out property <color> scrim-start: #000000e6;
+    in-out property <color> scrim-center: #00000099;
+    in-out property <color> scrim-end: #00000000;
+    in-out property <color> buffered: #ffffff40;
+}
+
+component VideoButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <length> icon-size: 24px;
+    in property <length> btn-height: 45px;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: btn-height;
+    min-width: content.preferred-width + 20px;
+    border-radius: 3px;
+    background: ta.pressed ? PlayerTheme.video-button-ripple
+              : (active ? #ffffff1a : (ta.has-hover ? #ffffff14 : transparent));
+    animate background { duration: 120ms; }
+
+    content := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: center;
+
+        Image {
+            source: icon;
+            width: icon-size;
+            height: icon-size;
+            colorize: PlayerTheme.white;
+            vertical-alignment: center;
+        }
+        if label != "" : Text {
+            text: label;
+            color: PlayerTheme.white;
+            font-size: 14px;
+            font-weight: 400;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component CloudStreamPlayer inherits Rectangle {
+    in-out property <bool> playing: false;
+    in-out property <bool> buffering: false;
+    in-out property <bool> controls-visible: true;
+    in-out property <bool> locked: false;
+    in-out property <bool> show-scrim: false;
+    in-out property <bool> speed-up-active: false;
+    in-out property <bool> episode-panel-open: false;
+    in-out property <int> active-dialog: 0; // 0=none, 1=sources, 2=speed, 3=tracks
+
+    in-out property <string> title: "";
+    in-out property <string> resolution-text: "";
+    in-out property <string> meta-line: "";
+    in-out property <string> overview: "";
+    in-out property <string> position-text: "00:00";
+    in-out property <string> duration-text: "00:00";
+    in-out property <float> progress: 0.0; // 0..1
+    in-out property <float> buffered-progress: 0.0; // 0..1
+    in-out property <float> volume: 100.0; // 0..150
+    in-out property <float> brightness: 1.0; // 0.1..1.0
+    in-out property <string> speed-text: "1x";
+    in-out property <string> resize-text: "Fit";
+    in-out property <bool> compressor-enabled: false;
+    in-out property <int> seek-amount-secs: 10;
+
+    in-out property <bool> show-volume-bar: false;
+    in-out property <bool> show-brightness-bar: false;
+    in-out property <string> seek-indicator-text: "";
+
+    in-out property <[LinkItem]> links: [];
+    in-out property <int> active-link-index: 0;
+    in-out property <[EpisodeItem]> episodes: [];
+    in-out property <int> active-episode-index: -1;
+    in-out property <bool> has-next-episode: false;
+
+    callback back-clicked();
+    callback toggle-play();
+    callback seek-delta(int);
+    callback seek-fraction(float);
+    callback skip-op();
+    callback next-episode();
+    callback select-episode(int);
+    callback select-link(int);
+    callback cycle-resize();
+    callback set-speed(float);
+    callback cycle-audio();
+    callback cycle-subtitle();
+    callback toggle-compressor();
+    callback toggle-lock();
+    callback user-interaction();
+    callback video-clicked();
+    callback wheel-volume(int);
+    callback hold-speed-start();
+    callback hold-speed-end();
+    callback swipe-volume(float);
+    callback swipe-brightness(float);
+    callback swipe-seek-preview(int);
+    callback swipe-seek-commit(int);
+
+    property <bool> dragging-seek: false;
+    property <float> drag-start-x: 0;
+    property <float> drag-start-y: 0;
+    property <int> swipe-mode: 0; // 0=none, 1=vol, 2=bright, 3=seek
+    property <float> swipe-start-vol: 100.0;
+    property <float> swipe-start-bright: 1.0;
+    property <int> pending-seek-secs: 0;
+
+    background: transparent;
+
+    // Software brightness dim over video
+    if brightness < 0.99 : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        opacity: Math.clamp(1.0 - brightness, 0.0, 0.85);
+    }
+
+    // Layer 2: Metadata scrim (after 8s paused, §8)
+    Rectangle {
+        x: 0px;
+        y: -10px;
+        width: Math.min(640px, parent.width);
+        height: parent.height + 10px;
+        opacity: show-scrim ? 1.0 : 0.0;
+        animate opacity { duration: show-scrim ? 500ms : 300ms; }
+        background: @linear-gradient(90deg, PlayerTheme.scrim-start 0%, PlayerTheme.scrim-center 55%, PlayerTheme.scrim-end 100%);
+
+        VerticalLayout {
+            alignment: center;
+            padding-left: 64px;
+            padding-right: 32px;
+            padding-bottom: 32px;
+
+            Text {
+                text: title;
+                color: PlayerTheme.white;
+                font-size: 30px;
+                font-weight: 700;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 88px;
+            }
+            if meta-line != "" : Text {
+                text: meta-line;
+                color: PlayerTheme.meta-line;
+                font-size: 14px;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+            if overview != "" : Text {
+                text: overview;
+                color: PlayerTheme.meta-overview;
+                font-size: 16px;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 130px;
+            }
+        }
+    }
+
+    // Layer 3: Shadow overlay (§4, §8)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: PlayerTheme.black-overlay;
+        opacity: (controls-visible && !locked) ? 1.0 : 0.0;
+        animate opacity { duration: 100ms; }
+    }
+
+    // Video gesture surface (tap, double-tap, wheel, hold-for-2x, swipe)
+    video-ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+
+        clicked => {
+            if !locked && swipe-mode == 0 {
+                root.video-clicked();
+            }
+        }
+        double-clicked => {
+            let rel-x = self.mouse-x / Math.max(1px, self.width);
+            if rel-x < 0.425 {
+                root.seek-delta(-seek-amount-secs);
+            } else if rel-x > 0.575 {
+                root.seek-delta(seek-amount-secs);
+            } else if !locked {
+                root.toggle-play();
+            }
+        }
+        pointer-event(ev) => {
+            if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                drag-start-x = self.mouse-x / 1px;
+                drag-start-y = self.mouse-y / 1px;
+                swipe-mode = 0;
+                swipe-start-vol = volume;
+                swipe-start-bright = brightness;
+                pending-seek-secs = 0;
+                if !locked {
+                    root.hold-speed-start();
+                }
+            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                root.hold-speed-end();
+                if swipe-mode == 3 && pending-seek-secs != 0 {
+                    root.swipe-seek-commit(pending-seek-secs);
+                }
+                swipe-mode = 0;
+            }
+        }
+        moved => {
+            if self.pressed && !locked {
+                let dx = (self.mouse-x / 1px) - drag-start-x;
+                let dy = (self.mouse-y / 1px) - drag-start-y;
+                let h = Math.max(1.0, self.height / 1px);
+                let threshold = h * 0.02;
+                if swipe-mode == 0 {
+                    if Math.abs(dy) > threshold && Math.abs(dy) > Math.abs(dx) {
+                        root.hold-speed-end();
+                        swipe-mode = (self.mouse-x < self.width / 2) ? 1 : 2;
+                    } else if Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy) {
+                        root.hold-speed-end();
+                        swipe-mode = 3;
+                    }
+                }
+                if swipe-mode == 1 {
+                    let delta-v = (-dy / h) * 200.0;
+                    root.swipe-volume(Math.clamp(swipe-start-vol + delta-v, 0.0, 150.0));
+                } else if swipe-mode == 2 {
+                    let delta-b = (-dy / h) * 2.0;
+                    root.swipe-brightness(Math.clamp(swipe-start-bright + delta-b, 0.1, 1.0));
+                } else if swipe-mode == 3 {
+                    let secs = Math.round((dx / Math.max(1.0, self.width / 1px)) * 120.0);
+                    pending-seek-secs = secs;
+                    root.swipe-seek-preview(secs);
+                }
+            }
+        }
+        scroll-event(ev) => {
+            if !locked {
+                if ev.delta-y > 0px {
+                    root.wheel-volume(5);
+                } else if ev.delta-y < 0px {
+                    root.wheel-volume(-5);
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // Layer 4: Top bar (§5)
+    Rectangle {
+        x: 0px;
+        y: (controls-visible && !locked) ? 0px : -50px;
+        width: parent.width;
+        height: 90px;
+        opacity: (controls-visible && !locked) ? 1.0 : 0.0;
+        animate y { duration: 200ms; }
+        animate opacity { duration: 200ms; }
+
+        // Back button (70x70, margin 5)
+        Rectangle {
+            x: 5px;
+            y: 5px;
+            width: 70px;
+            height: 70px;
+            border-radius: 35px;
+            background: back-ta.pressed ? PlayerTheme.video-ripple : (back-ta.has-hover ? #ffffff1a : transparent);
+            animate background { duration: 150ms; }
+
+            Image {
+                source: @image-url("icons/ic_baseline_arrow_back_24.svg");
+                width: 30px;
+                height: 30px;
+                x: 20px;
+                y: 20px;
+                colorize: PlayerTheme.white;
+            }
+            back-ta := TouchArea {
+                enabled: controls-visible && !locked;
+                mouse-cursor: pointer;
+                clicked => { root.back-clicked(); }
+            }
+        }
+
+        // Centered title block (margin L/R 80, top padding 20)
+        VerticalLayout {
+            x: 80px;
+            y: 20px;
+            width: Math.max(0px, parent.width - 160px);
+            spacing: 2.5px;
+
+            if resolution-text != "" : Text {
+                text: resolution-text;
+                color: PlayerTheme.white;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: title;
+                color: PlayerTheme.white;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 40px;
+            }
+        }
+    }
+
+    // Layer 4: Center controls (§6)
+    Rectangle {
+        x: 0px;
+        y: (parent.height - 100px) / 2;
+        width: parent.width;
+        height: 100px;
+        opacity: (controls-visible && !locked) ? 1.0 : 0.0;
+        animate opacity { duration: 100ms; }
+
+        // Rewind (left 50%, centered at 25%)
+        Rectangle {
+            x: parent.width * 0.25 - 35px;
+            y: 15px;
+            width: 70px;
+            height: 70px;
+
+            Rectangle {
+                x: 17.5px;
+                y: 17.5px;
+                width: 35px;
+                height: 35px;
+                border-radius: 17.5px;
+                background: rew-ta.pressed ? PlayerTheme.video-ripple : transparent;
+                animate background { duration: 150ms; }
+            }
+            Image {
+                source: @image-url("icons/netflix_skip_backward.svg");
+                x: 10px;
+                y: 10px;
+                width: 50px;
+                height: 50px;
+                colorize: PlayerTheme.white;
+            }
+            Text {
+                text: seek-amount-secs;
+                color: PlayerTheme.white;
+                font-size: 19px;
+                font-weight: 700;
+                x: 0px;
+                y: 0px;
+                width: 70px;
+                height: 70px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            rew-ta := TouchArea {
+                enabled: controls-visible && !locked;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.user-interaction();
+                    root.seek-delta(-seek-amount-secs);
+                }
+            }
+        }
+
+        // Play / Pause (centered at 50%, 100x100 holder, 70x70 icon)
+        Rectangle {
+            x: parent.width * 0.5 - 50px;
+            y: 0px;
+            width: 100px;
+            height: 100px;
+            border-radius: 50px;
+            background: play-ta.pressed ? PlayerTheme.video-ripple : transparent;
+            animate background { duration: 150ms; }
+
+            Image {
+                source: playing ? @image-url("icons/netflix_pause.svg") : @image-url("icons/netflix_play.svg");
+                x: 15px;
+                y: 15px;
+                width: 70px;
+                height: 70px;
+                colorize: PlayerTheme.white;
+            }
+            play-ta := TouchArea {
+                enabled: controls-visible && !locked;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.user-interaction();
+                    root.toggle-play();
+                }
+            }
+        }
+
+        // Fast-forward (right 50%, centered at 75%)
+        Rectangle {
+            x: parent.width * 0.75 - 35px;
+            y: 15px;
+            width: 70px;
+            height: 70px;
+
+            Rectangle {
+                x: 17.5px;
+                y: 17.5px;
+                width: 35px;
+                height: 35px;
+                border-radius: 17.5px;
+                background: fwd-ta.pressed ? PlayerTheme.video-ripple : transparent;
+                animate background { duration: 150ms; }
+            }
+            Image {
+                source: @image-url("icons/netflix_skip_forward.svg");
+                x: 10px;
+                y: 10px;
+                width: 50px;
+                height: 50px;
+                colorize: PlayerTheme.white;
+            }
+            Text {
+                text: seek-amount-secs;
+                color: PlayerTheme.white;
+                font-size: 19px;
+                font-weight: 700;
+                x: 0px;
+                y: 0px;
+                width: 70px;
+                height: 70px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            fwd-ta := TouchArea {
+                enabled: controls-visible && !locked;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.user-interaction();
+                    root.seek-delta(seek-amount-secs);
+                }
+            }
+        }
+    }
+
+    // Buffering indicator (40x40 ring centered, §6)
+    if buffering : Rectangle {
+        x: (parent.width - 40px) / 2;
+        y: (parent.height - 40px) / 2;
+        width: 40px;
+        height: 40px;
+        border-radius: 20px;
+        border-width: 4px;
+        border-color: PlayerTheme.white;
+        background: #00000040;
+    }
+
+    // Horizontal seek indicator (+N / -N, §9)
+    if seek-indicator-text != "" : Text {
+        x: 0px;
+        y: parent.height * 0.25;
+        width: parent.width;
+        text: seek-indicator-text;
+        color: PlayerTheme.white;
+        font-size: 30px;
+        font-weight: 700;
+        horizontal-alignment: center;
+    }
+
+    // Side level bar: Volume (left, §9)
+    if show-volume-bar : Rectangle {
+        x: 40px;
+        y: (parent.height - 150px) / 2 - 40px;
+        width: 24px;
+        height: 220px;
+
+        Image {
+            source: @image-url("icons/ic_baseline_volume_up_24.svg");
+            x: 0px;
+            y: 0px;
+            width: 24px;
+            height: 24px;
+            colorize: PlayerTheme.white;
+        }
+        Rectangle {
+            x: 9.5px;
+            y: 70px;
+            width: 5px;
+            height: 150px;
+            border-radius: 2.5px;
+            background: PlayerTheme.video-progress;
+            clip: true;
+
+            // 0-100% white bar
+            Rectangle {
+                x: 0px;
+                width: 5px;
+                height: 150px * Math.clamp(volume / 100.0, 0.0, 1.0);
+                y: 150px - self.height;
+                background: PlayerTheme.white;
+            }
+            // >100% orange boost bar
+            if volume > 100.0 : Rectangle {
+                x: 0px;
+                width: 5px;
+                height: 150px * Math.clamp((volume - 100.0) / 50.0, 0.0, 1.0);
+                y: 150px - self.height;
+                background: PlayerTheme.color-primary-orange;
+            }
+        }
+    }
+
+    // Side level bar: Brightness (right, §9)
+    if show-brightness-bar : Rectangle {
+        x: parent.width - 64px;
+        y: (parent.height - 150px) / 2 - 40px;
+        width: 24px;
+        height: 220px;
+
+        Image {
+            source: @image-url("icons/ic_baseline_brightness_7_24.svg");
+            x: 0px;
+            y: 0px;
+            width: 24px;
+            height: 24px;
+            colorize: PlayerTheme.white;
+        }
+        Rectangle {
+            x: 9.5px;
+            y: 70px;
+            width: 5px;
+            height: 150px;
+            border-radius: 2.5px;
+            background: PlayerTheme.video-progress;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                width: 5px;
+                height: 150px * Math.clamp(brightness, 0.0, 1.0);
+                y: 150px - self.height;
+                background: PlayerTheme.white;
+            }
+        }
+    }
+
+    // Layer 4: Bottom area (§7)
+    bottom-bar := VerticalLayout {
+        x: 0px;
+        y: (controls-visible && !locked) ? (parent.height - self.preferred-height - 10px) : (parent.height + 50px);
+        width: parent.width;
+        spacing: 4px;
+        opacity: (controls-visible && !locked) ? 1.0 : 0.0;
+        animate y { duration: 200ms; }
+        animate opacity { duration: 200ms; }
+
+        // 7a. Progress row (height 30)
+        HorizontalLayout {
+            height: 30px;
+            spacing: 12px;
+
+            Text {
+                text: position-text;
+                color: PlayerTheme.white;
+                font-size: 14px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                min-width: 52px;
+                // marginStart 20 via container padding
+            }
+
+            // Custom ExoPlayer-style TimeBar
+            time-bar := Rectangle {
+                horizontal-stretch: 1;
+                height: 30px;
+
+                // Track background
+                Rectangle {
+                    x: 0px;
+                    y: 14px;
+                    width: parent.width;
+                    height: 2px;
+                    background: PlayerTheme.video-progress;
+                }
+                // Buffered track
+                Rectangle {
+                    x: 0px;
+                    y: 14px;
+                    width: parent.width * Math.clamp(buffered-progress, 0.0, 1.0);
+                    height: 2px;
+                    background: PlayerTheme.buffered;
+                }
+                // Played track
+                Rectangle {
+                    x: 0px;
+                    y: 14px;
+                    width: parent.width * Math.clamp(progress, 0.0, 1.0);
+                    height: 2px;
+                    background: PlayerTheme.color-primary;
+                }
+                // Scrubber thumb (24px -> 26px dragging)
+                Rectangle {
+                    property <length> sz: dragging-seek ? 26px : 24px;
+                    width: sz;
+                    height: sz;
+                    border-radius: sz / 2;
+                    x: Math.clamp(parent.width * Math.clamp(progress, 0.0, 1.0) - sz / 2, 0px, parent.width - sz);
+                    y: (30px - sz) / 2;
+                    background: PlayerTheme.color-primary;
+                }
+
+                seek-ta := TouchArea {
+                    enabled: controls-visible && !locked;
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                            dragging-seek = true;
+                            root.user-interaction();
+                            let f = Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
+                            progress = f;
+                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                            if dragging-seek {
+                                dragging-seek = false;
+                                let f = Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
+                                root.seek-fraction(f);
+                            }
+                        }
+                    }
+                    moved => {
+                        if dragging-seek {
+                            let f = Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
+                            progress = f;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: duration-text;
+                color: PlayerTheme.white;
+                font-size: 14px;
+                vertical-alignment: center;
+                min-width: 52px;
+            }
+            Rectangle { width: 8px; } // marginEnd 20 total
+        }
+
+        // 7b. Button row
+        HorizontalLayout {
+            alignment: center;
+            spacing: 4px;
+
+            VideoButton {
+                icon: @image-url("icons/video_locked.svg");
+                icon-size: 30px;
+                label: "Lock";
+                clicked => { root.toggle-lock(); }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_baseline_aspect_ratio_24.svg");
+                label: resize-text;
+                clicked => { root.user-interaction(); root.cycle-resize(); }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_baseline_speed_24.svg");
+                label: speed-text;
+                clicked => {
+                    root.user-interaction();
+                    active-dialog = active-dialog == 2 ? 0 : 2;
+                }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_baseline_playlist_play_24.svg");
+                label: "Source";
+                btn-height: 40px;
+                clicked => {
+                    root.user-interaction();
+                    active-dialog = active-dialog == 1 ? 0 : 1;
+                }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_baseline_equalizer_24.svg");
+                label: "Tracks";
+                btn-height: 40px;
+                clicked => {
+                    root.user-interaction();
+                    active-dialog = active-dialog == 3 ? 0 : 3;
+                }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_compressor_24.svg");
+                label: "Compressor";
+                btn-height: 40px;
+                active: compressor-enabled;
+                clicked => { root.user-interaction(); root.toggle-compressor(); }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_baseline_fast_forward_24.svg");
+                label: "Skip OP";
+                clicked => { root.user-interaction(); root.skip-op(); }
+            }
+            if has-next-episode : VideoButton {
+                icon: @image-url("icons/ic_baseline_skip_next_24.svg");
+                label: "Next episode";
+                clicked => { root.user-interaction(); root.next-episode(); }
+            }
+        }
+    }
+
+    // Locked-mode unlock button (§8: hides everything except lock button)
+    if locked && controls-visible : Rectangle {
+        x: 20px;
+        y: parent.height - 55px;
+        width: 110px;
+        height: 45px;
+        border-radius: 3px;
+        background: PlayerTheme.skip-op-transparent;
+        border-width: 1px;
+        border-color: #ffffff40;
+
+        VideoButton {
+            width: parent.width;
+            icon: @image-url("icons/video_locked.svg");
+            icon-size: 30px;
+            label: "Unlock";
+            clicked => { root.toggle-lock(); }
+        }
+    }
+
+    // Layer 6: Speed-up indicator (45x45, top 30px, §9)
+    if speed-up-active : Rectangle {
+        x: (parent.width - 45px) / 2;
+        y: 30px;
+        width: 45px;
+        height: 45px;
+        border-radius: 22.5px;
+        background: PlayerTheme.skip-op-transparent;
+        border-width: 1px;
+        border-color: PlayerTheme.white;
+
+        Image {
+            source: @image-url("icons/speedup.svg");
+            width: 24px;
+            height: 24px;
+            x: 10.5px;
+            y: 10.5px;
+            colorize: PlayerTheme.white;
+        }
+    }
+
+    // Layer 6: Skip Opening / Next Episode button (150x40, top-right, §12)
+    if !locked && controls-visible : Rectangle {
+        property <bool> is-next: has-next-episode && progress >= 0.5;
+        x: parent.width - 250px;
+        y: 60px;
+        width: 150px;
+        height: 40px;
+        border-radius: 4px;
+        background: skip-ta.pressed ? PlayerTheme.video-button-ripple : PlayerTheme.skip-op-transparent;
+        border-width: 1px;
+        border-color: PlayerTheme.white;
+
+        Text {
+            text: is-next ? "Next episode" : "Skip Opening";
+            color: PlayerTheme.white;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        skip-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.user-interaction();
+                if is-next {
+                    root.next-episode();
+                } else {
+                    root.skip-op();
+                }
+            }
+        }
+    }
+
+    // Layer 6: Episode tab (right edge, vertically centered, §12)
+    if !locked && episodes.length > 0 && !episode-panel-open : Rectangle {
+        x: (controls-visible ? parent.width - 44px : parent.width + 50px);
+        y: (parent.height - 44px) / 2;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: ep-tab-ta.pressed ? PlayerTheme.video-ripple : PlayerTheme.skip-op-transparent;
+        animate x { duration: 200ms; }
+
+        Image {
+            source: @image-url("icons/ic_baseline_arrow_back_ios_24.svg");
+            width: 18px;
+            height: 18px;
+            x: 15px;
+            y: 13px;
+            colorize: PlayerTheme.white;
+        }
+        ep-tab-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                episode-panel-open = true;
+                if playing {
+                    root.toggle-play();
+                }
+            }
+        }
+    }
+
+    // Layer 6: Episode panel (350px wide, right-aligned, #111111, §12)
+    if episode-panel-open : Rectangle {
+        x: parent.width - 350px;
+        y: 0px;
+        width: 350px;
+        height: parent.height;
+        background: PlayerTheme.primary-black-bg;
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                padding: 10px;
+                alignment: space-between;
+                Text {
+                    text: "Episodes";
+                    color: PlayerTheme.white;
+                    font-size: 15px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                VideoButton {
+                    icon: @image-url("icons/ic_baseline_arrow_back_24.svg");
+                    label: "Close";
+                    btn-height: 32px;
+                    clicked => { episode-panel-open = false; }
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 4px;
+                    for ep[idx] in episodes : Rectangle {
+                        height: 52px;
+                        border-radius: 4px;
+                        background: idx == active-episode-index ? #3d50fa40 : (ep-row-ta.has-hover ? #ffffff14 : transparent);
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: ep.name;
+                                    color: PlayerTheme.white;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                if ep.subtitle != "" : Text {
+                                    text: ep.subtitle;
+                                    color: PlayerTheme.meta-line;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        ep-row-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                episode-panel-open = false;
+                                root.select-episode(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 6: Floating dialogs (§12: Sources=1, Speed=2, Tracks=3)
+    if active-dialog != 0 : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #00000080;
+
+        TouchArea {
+            clicked => { active-dialog = 0; }
+        }
+
+        Rectangle {
+            width: 340px;
+            height: 280px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            background: PlayerTheme.primary-black-bg;
+            border-width: 1px;
+            border-color: #ffffff30;
+
+            TouchArea {} // absorb clicks inside card
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: active-dialog == 1 ? "Sources" : (active-dialog == 2 ? "Playback Speed" : "Tracks");
+                        color: PlayerTheme.white;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: #ffffff1a;
+                        Text { text: "✕"; color: PlayerTheme.white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { active-dialog = 0; }
+                        }
+                    }
+                }
+
+                if active-dialog == 1 : ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 6px;
+                        for lk in links : Rectangle {
+                            height: 36px;
+                            border-radius: 4px;
+                            background: lk.index == active-link-index ? PlayerTheme.color-primary : #ffffff14;
+                            Text {
+                                x: 12px;
+                                text: lk.label;
+                                color: PlayerTheme.white;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    active-dialog = 0;
+                                    root.select-link(lk.index);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if active-dialog == 2 : VerticalLayout {
+                    spacing: 8px;
+                    for row in [
+                        [0.25, 0.5, 0.75, 1.0],
+                        [1.25, 1.5, 1.75, 2.0],
+                    ] : HorizontalLayout {
+                        spacing: 8px;
+                        for sp in row : Rectangle {
+                            horizontal-stretch: 1;
+                            height: 40px;
+                            border-radius: 4px;
+                            background: #ffffff1a;
+                            Text {
+                                text: sp + "x";
+                                color: PlayerTheme.white;
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    active-dialog = 0;
+                                    root.set-speed(sp);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if active-dialog == 3 : VerticalLayout {
+                    spacing: 10px;
+                    VideoButton {
+                        icon: @image-url("icons/ic_baseline_equalizer_24.svg");
+                        label: "Cycle Audio Track";
+                        clicked => { root.cycle-audio(); }
+                    }
+                    VideoButton {
+                        icon: @image-url("icons/ic_baseline_subtitles_24.svg");
+                        label: "Cycle Subtitle Track";
+                        clicked => { root.cycle-subtitle(); }
+                    }
+                }
+            }
+        }
+    }
+}

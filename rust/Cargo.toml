@@ -12,6 +12,7 @@ members = [
     "crates/ruststream-downloads",
     "crates/ruststream-app",
     "crates/ruststream-cli",
+    "crates/ruststream-desktop",
     "crates/ruststream-sdk",
 ]
 
