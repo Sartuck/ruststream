@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+libloading = "0.8"
 ruststream-core = { path = "../ruststream-core" }
 serde.workspace = true
 tokio.workspace = true

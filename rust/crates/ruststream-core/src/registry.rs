@@ -21,6 +21,10 @@ impl ApiHolder {
         self.providers.write().await.insert(name, provider);
     }
 
+    pub async fn unregister_provider(&self, name: &str) -> bool {
+        self.providers.write().await.remove(name).is_some()
+    }
+
     pub async fn register_extractor(&self, extractor: Arc<dyn ExtractorApi>) {
         self.extractors.write().await.push(extractor);
     }

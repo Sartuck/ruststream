@@ -11,12 +11,12 @@ use ruststream_core::registry::ApiHolder;
 use ruststream_downloads::{DownloadJob, DownloadManager};
 use ruststream_extractors::register_builtin_extractors;
 use ruststream_http::client::{HttpClient, HttpConfig};
-use ruststream_player::{PlaybackState, PlayerBackend, PlayerCommand};
+use ruststream_player::{PlaybackState, PlayerBackend, PlayerCommand, ResizeMode};
 use ruststream_plugins::{
     cs3_android::{cs3_supported_on_platform, Cs3Bridge, Cs3Plugin},
     HostHttpPolicy, PluginEntry, PluginManager, WasmPlugin,
 };
-use ruststream_storage::{Bookmark, ResumePosition, Storage, WatchStatus};
+use ruststream_storage::{Bookmark, PlayerResize, ResumePosition, Settings, Storage, WatchStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -38,6 +38,7 @@ pub struct AppState {
     pub repos: Vec<String>,
     pub available_plugins: Vec<PluginEntry>,
     pub installed_plugins: Vec<String>,
+    pub settings: Settings,
     pub error: Option<String>,
 }
 
@@ -52,6 +53,15 @@ pub enum AppEvent {
     PausePlayback,
     ResumePlayback,
     StopPlayback,
+    SeekPlayback { position_ms: u64 },
+    SetVolume { volume: u8 },
+    SetSpeed { speed: f32 },
+    CycleAudio,
+    CycleSubtitle,
+    CycleResize,
+    AdjustSubDelay { delta_ms: i64 },
+    SelectLink { index: usize },
+    SyncPlayback,
     SaveResume {
         media_url: String,
         episode_data: String,
@@ -68,6 +78,13 @@ pub enum AppEvent {
     },
     UninstallPlugin { internal_name: String },
     RefreshLibrary,
+    UpdateSettings { settings: Settings },
+    StartDownload {
+        #[serde(default)]
+        provider: String,
+        url: String,
+        filename: String,
+    },
 }
 
 /// Native-layer user confirmation hook required before installing any plugin.
@@ -148,6 +165,7 @@ impl AppController {
             .get_setting("repos")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let settings = storage.load_settings();
 
         Ok(Self {
             http,
@@ -165,6 +183,7 @@ impl AppController {
                 history,
                 repos,
                 installed_plugins,
+                settings,
                 ..Default::default()
             }),
         })
@@ -178,6 +197,10 @@ impl AppController {
     pub fn with_cs3_bridge(mut self, bridge: Arc<dyn Cs3Bridge>) -> Self {
         self.cs3_bridge = Some(bridge);
         self
+    }
+
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.storage
     }
 
     pub async fn register_provider(&self, provider: Arc<dyn MainApi>) {
@@ -236,13 +259,57 @@ impl AppController {
             AppEvent::PlayEpisode { provider, data } => {
                 let api = self.get_provider(&provider).await?;
                 let links = api.load_links(&data).await?;
-                let first = links
-                    .first()
-                    .ok_or_else(|| RustStreamError::NotFound("no playable links".into()))?;
-                self.player.load(first, &[]).await?;
+                if links.is_empty() {
+                    return Err(RustStreamError::NotFound("no playable links".into()));
+                }
+                let mut resolved = Vec::new();
+                for link in &links {
+                    resolved.extend(self.resolve_link(link).await);
+                }
+                if resolved.is_empty() {
+                    resolved = links;
+                }
+                let mut last_err = None;
+                let mut loaded = false;
+                for link in &resolved {
+                    match self.player.load(link, &[]).await {
+                        Ok(()) => {
+                            loaded = true;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if !loaded {
+                    return Err(last_err.unwrap_or_else(|| {
+                        RustStreamError::ErrorLoading("all links failed".into())
+                    }));
+                }
+                let (saved_pos, settings) = {
+                    let st = self.state.read().await;
+                    let media_url = st.detail.as_ref().map(|d| d.url.as_str()).unwrap_or("");
+                    let resume = self.storage.get_resume(media_url).ok().flatten();
+                    (
+                        resume.filter(|r| r.episode_data == data).map(|r| r.position_ms),
+                        st.settings.clone(),
+                    )
+                };
+                if let Some(pos_ms) = saved_pos.filter(|&ms| ms > 5_000) {
+                    let _ = self.player.send(PlayerCommand::SeekMs(pos_ms)).await;
+                }
+                if (settings.playback_speed - 1.0).abs() > 0.01 {
+                    let _ = self.player.send(PlayerCommand::SetSpeed(settings.playback_speed)).await;
+                }
+                let resize = match settings.resize_mode {
+                    PlayerResize::Fit => ResizeMode::Fit,
+                    PlayerResize::Fill => ResizeMode::Fill,
+                    PlayerResize::Zoom => ResizeMode::Zoom,
+                };
+                let _ = self.player.send(PlayerCommand::SetResize(resize)).await;
+                let _ = self.player.send(PlayerCommand::SetSubtitleFontSize(settings.sub_font_size)).await;
                 let playback = self.player.state().await;
                 let mut st = self.state.write().await;
-                st.links = links;
+                st.links = resolved;
                 st.playback = playback;
                 st.error = None;
             }
@@ -256,6 +323,63 @@ impl AppController {
             }
             AppEvent::StopPlayback => {
                 self.player.send(PlayerCommand::Stop).await?;
+                self.state.write().await.playback = self.player.state().await;
+            }
+            AppEvent::SeekPlayback { position_ms } => {
+                self.player.send(PlayerCommand::SeekMs(position_ms)).await?;
+                self.state.write().await.playback = self.player.state().await;
+            }
+            AppEvent::SetVolume { volume } => {
+                self.player.send(PlayerCommand::SetVolume(volume)).await?;
+                self.state.write().await.playback = self.player.state().await;
+            }
+            AppEvent::SetSpeed { speed } => {
+                self.player.send(PlayerCommand::SetSpeed(speed.clamp(0.1, 2.0))).await?;
+                self.state.write().await.playback = self.player.state().await;
+            }
+            AppEvent::CycleAudio => {
+                self.player.send(PlayerCommand::CycleAudio).await?;
+            }
+            AppEvent::CycleSubtitle => {
+                self.player.send(PlayerCommand::CycleSubtitle).await?;
+            }
+            AppEvent::CycleResize => {
+                let mut settings = self.state.read().await.settings.clone();
+                settings.resize_mode = match settings.resize_mode {
+                    PlayerResize::Fit => PlayerResize::Fill,
+                    PlayerResize::Fill => PlayerResize::Zoom,
+                    PlayerResize::Zoom => PlayerResize::Fit,
+                };
+                let mode = match settings.resize_mode {
+                    PlayerResize::Fit => ResizeMode::Fit,
+                    PlayerResize::Fill => ResizeMode::Fill,
+                    PlayerResize::Zoom => ResizeMode::Zoom,
+                };
+                self.player.send(PlayerCommand::SetResize(mode)).await?;
+                self.storage.save_settings(&settings)?;
+                self.state.write().await.settings = settings;
+            }
+            AppEvent::AdjustSubDelay { delta_ms } => {
+                let mut settings = self.state.read().await.settings.clone();
+                settings.sub_delay_ms = (settings.sub_delay_ms + delta_ms).clamp(-30_000, 30_000);
+                self.player
+                    .send(PlayerCommand::SetSubtitleDelayMs(settings.sub_delay_ms))
+                    .await?;
+                self.storage.save_settings(&settings)?;
+                self.state.write().await.settings = settings;
+            }
+            AppEvent::SelectLink { index } => {
+                let link = {
+                    let st = self.state.read().await;
+                    st.links
+                        .get(index)
+                        .cloned()
+                        .ok_or_else(|| RustStreamError::NotFound("link index out of range".into()))?
+                };
+                self.player.load(&link, &[]).await?;
+                self.state.write().await.playback = self.player.state().await;
+            }
+            AppEvent::SyncPlayback => {
                 self.state.write().await.playback = self.player.state().await;
             }
             AppEvent::SaveResume {
@@ -393,8 +517,47 @@ impl AppController {
             }
             AppEvent::UninstallPlugin { internal_name } => {
                 let mgr = PluginManager::new(&self.plugins_dir)?;
+                // If internal_name is a .wasm stem whose ProviderInfo.name differs, unregister both.
+                let wasm_path = self.plugins_dir.join(format!("{internal_name}.wasm"));
+                if let Ok(bytes) = std::fs::read(&wasm_path) {
+                    if let Ok(p) = WasmPlugin::from_bytes(&bytes) {
+                        let info_name = p.info().name;
+                        if info_name != internal_name {
+                            self.holder.unregister_provider(&info_name).await;
+                        }
+                    }
+                }
                 mgr.uninstall(&internal_name)?;
-                self.state.write().await.installed_plugins = mgr.list_installed()?;
+                // Also remove any .wasm file whose ProviderInfo.name matches internal_name.
+                for stem in mgr.list_installed()? {
+                    let p = self.plugins_dir.join(format!("{stem}.wasm"));
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if let Ok(plugin) = WasmPlugin::from_bytes(&bytes) {
+                            if plugin.info().name == internal_name {
+                                mgr.uninstall(&stem)?;
+                            }
+                        }
+                    }
+                }
+                self.holder.unregister_provider(&internal_name).await;
+                let providers: Vec<ProviderInfo> = self
+                    .holder
+                    .all_providers()
+                    .await
+                    .into_iter()
+                    .map(|p| p.info())
+                    .collect();
+                let mut state = self.state.write().await;
+                state.installed_plugins = mgr.list_installed()?;
+                state.providers = providers;
+                if !state
+                    .active_provider
+                    .as_deref()
+                    .is_some_and(|a| state.providers.iter().any(|p| p.name == a))
+                {
+                    state.active_provider = state.providers.first().map(|p| p.name.clone());
+                    state.home = None;
+                }
             }
             AppEvent::RefreshLibrary => {
                 let bookmarks = self.storage.list_bookmarks(None)?;
@@ -404,6 +567,44 @@ impl AppController {
                 st.bookmarks = bookmarks;
                 st.history = history;
                 st.downloads = downloads;
+            }
+            AppEvent::UpdateSettings { settings } => {
+                self.storage.save_settings(&settings)?;
+                self.state.write().await.settings = settings;
+            }
+            AppEvent::StartDownload {
+                provider,
+                url,
+                filename,
+            } => {
+                let resolved_url = if !provider.is_empty() {
+                    let api = self.get_provider(&provider).await?;
+                    let links = api.load_links(&url).await?;
+                    links
+                        .into_iter()
+                        .next()
+                        .map(|l| l.url)
+                        .unwrap_or(url)
+                } else {
+                    url
+                };
+                let base_dir = self
+                    .state
+                    .read()
+                    .await
+                    .settings
+                    .download_dir
+                    .clone()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.plugins_dir.parent().unwrap_or(&self.plugins_dir).join("downloads"));
+                let safe_name: String = filename
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                let dest = base_dir.join(if safe_name.is_empty() { "video.mp4".to_string() } else { safe_name });
+                self.downloads.download_now(&resolved_url, dest).await?;
+                let downloads = self.downloads.list().await;
+                self.state.write().await.downloads = downloads;
             }
         }
         Ok(self.state().await)
@@ -415,6 +616,48 @@ impl AppController {
             .await
             .ok_or_else(|| RustStreamError::NotFound(format!("provider `{name}` not found")))
     }
+
+    async fn resolve_link(&self, link: &ExtractorLink) -> Vec<ExtractorLink> {
+        if looks_like_direct_media(&link.url) {
+            return vec![link.clone()];
+        }
+        if let Some(ext) = self.holder.find_extractor_for_url(&link.url).await {
+            let referer = (!link.referer.is_empty()).then_some(link.referer.as_str());
+            if let Ok((found, _subs)) = ext.get_url(&link.url, referer).await {
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+        if let Ok(body) = self.http.get_text(&link.url, Some(&link.headers)).await {
+            let unescaped = body.replace("\\/", "/");
+            let mut extracted = Vec::new();
+            for token in unescaped.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')) {
+                if (token.starts_with("https://") || token.starts_with("http://"))
+                    && looks_like_direct_media(token)
+                {
+                    let mut l = link.clone();
+                    l.url = token.to_string();
+                    l.is_m3u8 = token.to_ascii_lowercase().contains(".m3u8");
+                    extracted.push(l);
+                    if extracted.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if !extracted.is_empty() {
+                return extracted;
+            }
+        }
+        vec![link.clone()]
+    }
+}
+
+fn looks_like_direct_media(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    [".mp4", ".m3u8", ".mkv", ".webm", ".mpd", ".ts", ".avi"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
 }
 
 fn unix_now() -> i64 {
@@ -594,17 +837,45 @@ mod tests {
         let player = Arc::new(InMemoryPlayer::default());
         let app = AppController::new_with_deps(storage, player).await.unwrap();
 
-        // 1. Tier 2 WASM: SampleWasmProvider
-        let sample_wasm = include_bytes!("../../../extensions/SampleWasmProvider.wasm");
-        app.register_provider(Arc::new(WasmPlugin::from_bytes(sample_wasm).unwrap()))
+        // 1. Tier 2 WASM (inline WAT test fixture; no bundled .wasm files in repo)
+        let info_json = r#"{"name":"SampleWasmProvider","mainUrl":"https://sample.ruststream.app","lang":"en","supportedTypes":["Movie"],"hasMainPage":true}"#;
+        let home_json = r#"{"items":[{"name":"Featured","list":[{"name":"Big Buck Bunny","url":"https://sample.ruststream.app/bbb","apiName":"SampleWasmProvider","type":"Movie"}],"isHorizontalImages":false}],"hasNext":false}"#;
+        let load_json = r#"{"name":"Big Buck Bunny","url":"https://sample.ruststream.app/bbb","apiName":"SampleWasmProvider","type":"Movie","episodes":[{"data":"https://sample.ruststream.app/bbb.mp4","name":"Full Movie","season":1,"episode":1}]}"#;
+        let links_json = r#"[{"source":"SampleWasmProvider","name":"1080p","url":"https://sample.ruststream.app/bbb.mp4","referer":"","quality":1080,"isM3u8":false,"headers":{}}]"#;
+        let wat_src = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{info}")
+                (data (i32.const 2048) "{home}")
+                (data (i32.const 3072) "{load}")
+                (data (i32.const 4096) "{links}")
+                (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+                (func (export "rs_abi_version") (result i32) (i32.const 1))
+                (func (export "rs_info") (result i64)
+                    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {info_len})))
+                (func (export "rs_get_main_page") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.const {home_len})))
+                (func (export "rs_search") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.const {home_len})))
+                (func (export "rs_load") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 3072) (i64.const 32)) (i64.const {load_len})))
+                (func (export "rs_load_links") (param i32 i32) (result i64)
+                    (i64.or (i64.shl (i64.const 4096) (i64.const 32)) (i64.const {links_len})))
+            )"#,
+            info = info_json.replace('"', "\\\""),
+            info_len = info_json.len(),
+            home = home_json.replace('"', "\\\""),
+            home_len = home_json.len(),
+            load = load_json.replace('"', "\\\""),
+            load_len = load_json.len(),
+            links = links_json.replace('"', "\\\""),
+            links_len = links_json.len(),
+        );
+        let sample_wasm = wat::parse_str(&wat_src).unwrap();
+        app.register_provider(Arc::new(WasmPlugin::from_bytes(&sample_wasm).unwrap()))
             .await;
 
-        // 2. Tier 2 WASM: InternetArchive
-        let ia_wasm = include_bytes!("../../../extensions/internet-archive/InternetArchive.wasm");
-        app.register_provider(Arc::new(WasmPlugin::from_bytes(ia_wasm).unwrap()))
-            .await;
-
-        // 3. Tier 1 Declarative: NginxAutoindex
+        // 2. Tier 1 Declarative: NginxAutoindex
         let nginx_json = include_str!("../../../extensions/declarative/nginx-autoindex.provider.json")
             .replace("https://media.example.org", &format!("http://{addr}"));
         let spec = DeclarativeSpec::from_json(&nginx_json).unwrap();
@@ -642,17 +913,6 @@ mod tests {
             .unwrap();
         assert!(s.playback.is_playing);
         assert!(s.links[0].url.ends_with(".mp4"));
-
-        // Drive InternetArchive load_links -> playback
-        let s = app
-            .dispatch(AppEvent::PlayEpisode {
-                provider: "InternetArchive".into(),
-                data: "https://archive.org/download/BigBuckBunny_328/BigBuckBunny_512kb.mp4".into(),
-            })
-            .await
-            .unwrap();
-        assert!(s.playback.is_playing);
-        assert_eq!(s.links[0].source, "InternetArchive");
 
         // Drive NginxAutoindex Tier 1 end-to-end -> playback
         let s = app
@@ -701,5 +961,41 @@ mod tests {
         if !cs3_supported_on_platform() {
             assert!(err.to_string().contains("only supported on Android"));
         }
+    }
+
+    #[tokio::test]
+    async fn uninstall_plugin_removes_wasm_and_unregisters_provider() {
+        let dir = std::env::temp_dir().join(format!("ruststream_uninstall_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info_json = r#"{"name":"Removable","mainUrl":"https://rem.test","lang":"en","supportedTypes":["Movie"],"hasMainPage":false}"#;
+        let wat_src = format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 1024) "{info}")
+                (func (export "alloc") (param i32) (result i32) (i32.const 2048))
+                (func (export "rs_abi_version") (result i32) (i32.const 1))
+                (func (export "rs_info") (result i64) (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len}))))"#,
+            info = info_json.replace('"', "\\\""),
+            len = info_json.len(),
+        );
+        std::fs::write(dir.join("Removable.wasm"), wat::parse_str(&wat_src).unwrap()).unwrap();
+
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let app = AppController::new_with_plugins_dir(storage, Arc::new(InMemoryPlayer::default()), &dir)
+            .await
+            .unwrap();
+        assert_eq!(app.state().await.installed_plugins, vec!["Removable"]);
+        assert_eq!(app.state().await.providers.len(), 1);
+
+        let s = app
+            .dispatch(AppEvent::UninstallPlugin {
+                internal_name: "Removable".into(),
+            })
+            .await
+            .unwrap();
+        assert!(s.installed_plugins.is_empty());
+        assert!(s.providers.is_empty());
+        assert!(s.active_provider.is_none());
+        assert!(!dir.join("Removable.wasm").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

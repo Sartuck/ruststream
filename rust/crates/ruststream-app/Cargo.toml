@@ -16,3 +16,6 @@ ruststream-storage = { path = "../ruststream-storage" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+wat.workspace = true

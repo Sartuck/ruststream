@@ -11,7 +11,7 @@ Measured on Windows x86_64 (`cargo build --manifest-path rust/Cargo.toml -p rust
 | Home Page (`home`, mock) | **25.4 ms** | *TBD (measure on same device)* | Process start + `MockProvider::get_main_page` |
 | Search (`search "test"`, mock) | **25.6 ms** | *TBD (measure on same device)* | Process start + `MockProvider::search` |
 | WASM Plugin Load (`SampleWasmProvider.wasm`) | **48.0 ms** (81.3 KiB `.wasm`) | *N/A* | Cranelift compile + `rs_abi_version` + `rs_info` |
-| Idle RAM | *TBD (desktop Tauri shell)* | *TBD (measure on same device)* | Pending Tauri desktop build outside sandbox |
+| Idle RAM | *TBD (desktop Slint shell)* | *TBD (measure on same device)* | `ruststream-desktop` is Slint 1.9 (`34.27 MiB` release binary); `libmpv-2.dll` not on PATH yet for live playback benchmark |
 
 ## Reproducing
 

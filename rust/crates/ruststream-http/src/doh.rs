@@ -1,10 +1,11 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use hickory_resolver::config::{
     NameServerConfig, NameServerConfigGroup, Protocol, ResolverConfig, ResolverOpts,
 };
 use hickory_resolver::TokioAsyncResolver;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use ruststream_core::error::RustStreamError;
 use serde::{Deserialize, Serialize};
 
 /// DNS-over-HTTPS provider options matching CloudStream's network settings.
@@ -67,5 +68,54 @@ impl Resolve for DohDnsResolver {
             let addrs: Addrs = Box::new(lookup.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
         })
+    }
+}
+
+/// Resolve `host:port` via system DNS, falling back to Cloudflare/Google DoH on failure.
+pub async fn resolve_with_doh_fallback(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, RustStreamError> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        let collected: Vec<SocketAddr> = addrs.collect();
+        if !collected.is_empty() {
+            return Ok(collected);
+        }
+    }
+
+    let mut last_err = None;
+    for provider in [DohProvider::Cloudflare, DohProvider::Google] {
+        if let Some(doh) = provider.into_resolver() {
+            match doh.resolver.lookup_ip(host).await {
+                Ok(lookup) => {
+                    let addrs: Vec<SocketAddr> =
+                        lookup.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+                    if !addrs.is_empty() {
+                        return Ok(addrs);
+                    }
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+    }
+
+    Err(RustStreamError::Network(format!(
+        "dns lookup `{host}`: {}",
+        last_err.unwrap_or_else(|| "no addresses found".into())
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_with_doh_fallback_accepts_ip_literals() {
+        let addrs = resolve_with_doh_fallback("127.0.0.1", 8080).await.unwrap();
+        assert_eq!(addrs, vec!["127.0.0.1:8080".parse().unwrap()]);
     }
 }

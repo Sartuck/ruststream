@@ -1,0 +1,1382 @@
+import { ScrollView, LineEdit, Slider } from "std-widgets.slint";
+import { CloudStreamPlayer, PlayerTheme, EpisodeItem, LinkItem } from "player.slint";
+export { EpisodeItem, LinkItem, PlayerTheme }
+
+export struct MediaCard {
+    name: string,
+    url: string,
+    api_name: string,
+    media_type: string,
+    quality: string,
+    year: string,
+    poster: image,
+}
+
+export struct HomeRow {
+    name: string,
+    cards: [MediaCard],
+}
+
+export struct ProviderItem {
+    name: string,
+    main_url: string,
+    lang: string,
+}
+
+export struct PluginItem {
+    name: string,
+    internal_name: string,
+    version: string,
+    language: string,
+    url: string,
+    sha256: string,
+    is_cs3: bool,
+    installed: bool,
+}
+
+export struct DownloadItem {
+    url: string,
+    status: string,
+}
+
+export global Theme {
+    in-out property <color> bg: #111111;
+    in-out property <color> surface: #161616;
+    in-out property <color> nav-bg: #1c1c20;
+    in-out property <color> elevated: #2b2c30;
+    in-out property <color> primary: #3d50fa;
+    in-out property <color> primary-dark: #2736b8;
+    in-out property <color> on-primary: #ffffff;
+    in-out property <color> ongoing: #f53b66;
+    in-out property <color> text: #e9eaee;
+    in-out property <color> muted: #9ba0a4;
+    in-out property <color> icon: #9ba0a6;
+    in-out property <color> border: #ffffff14;
+}
+
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <color> bg-color: Theme.elevated;
+    in property <color> fg-color: Theme.text;
+    border-radius: 12px;
+    background: bg-color;
+    height: 24px;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: label;
+            color: fg-color;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path: "";
+    in property <bool> primary: false;
+    callback clicked();
+    height: 38px;
+    border-radius: 19px;
+    background: primary ? (ta.has-hover ? Theme.primary-dark : Theme.primary) : (ta.has-hover ? Theme.border : Theme.elevated);
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 7px;
+        alignment: center;
+        if icon-path != "" : VerticalLayout {
+            alignment: center;
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                fill: primary ? Theme.on-primary : Theme.text;
+                commands: icon-path;
+            }
+        }
+        Text {
+            text: label;
+            color: primary ? Theme.on-primary : Theme.text;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component NavButton inherits Rectangle {
+    in property <string> icon-path;
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    width: 64px;
+    height: 58px;
+    border-radius: 12px;
+    background: active ? Theme.primary.transparentize(0.82) : (ta.has-hover ? Theme.border : transparent);
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Path {
+                width: 22px;
+                height: 22px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                fill: active ? Theme.primary : (ta.has-hover ? Theme.text : Theme.icon);
+                commands: icon-path;
+            }
+        }
+        Text {
+            text: label;
+            color: active ? Theme.primary : (ta.has-hover ? Theme.text : Theme.icon);
+            font-size: 10px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PosterCard inherits Rectangle {
+    in property <MediaCard> card;
+    callback clicked();
+    width: 150px;
+    height: 272px;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 150px;
+            height: 222px;
+            border-radius: 10px;
+            border-width: 2px;
+            border-color: ta.has-hover ? Theme.primary : transparent;
+            background: @linear-gradient(155deg, Theme.elevated 0%, Theme.surface 100%);
+            clip: true;
+
+            if card.poster.width > 0 : Image {
+                width: parent.width;
+                height: parent.height;
+                source: card.poster;
+                image-fit: cover;
+            }
+
+            // Subtle bottom gradient for badge legibility
+            Rectangle {
+                y: parent.height - 64px;
+                width: parent.width;
+                height: 64px;
+                background: @linear-gradient(180deg, Theme.bg.transparentize(1.0) 0%, Theme.bg.transparentize(0.2) 100%);
+            }
+
+            VerticalLayout {
+                padding: 10px;
+                alignment: space-between;
+                Text {
+                    text: card.poster.width > 0 ? "" : card.name;
+                    color: Theme.muted.transparentize(0.5);
+                    font-size: 14px;
+                    font-weight: 800;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg.transparentize(0.15);
+                        height: 22px;
+                        HorizontalLayout {
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            Text {
+                                text: card.quality != "" ? card.quality : card.media_type;
+                                color: Theme.text;
+                                font-size: 10px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: card.name;
+            color: Theme.text;
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: card.year != "" ? card.api_name + " · " + card.year : card.api_name;
+            color: Theme.muted;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "RustStream";
+    icon: @image-url("../../../../logo.jpg");
+    preferred-width: 1200px;
+    preferred-height: 760px;
+    min-width: 860px;
+    min-height: 580px;
+    background: player-active ? transparent : Theme.bg;
+
+    // Navigation & view state
+    in-out property <int> active-tab: 0; // 0=Home, 1=Search, 2=Library, 3=Downloads, 4=Settings
+    in-out property <bool> showing-detail: false;
+
+    // Hero & Home
+    in-out property <bool> has-hero: false;
+    in-out property <MediaCard> hero-item;
+    in-out property <[ProviderItem]> providers: [];
+    in-out property <string> active-provider: "";
+    in-out property <[HomeRow]> home-rows: [];
+
+    // Search
+    in-out property <string> search-query: "";
+    in-out property <[MediaCard]> search-results: [];
+
+    // Library
+    in-out property <[MediaCard]> bookmarks: [];
+    in-out property <int> library-filter: 0; // 0=All, 1=Watching, 2=Completed, 3=On Hold, 4=Dropped, 5=Plan to Watch
+
+    // Downloads
+    in-out property <[DownloadItem]> downloads: [];
+
+    // Settings & Extensions
+    in-out property <int> selected-theme: 0;
+    in-out property <int> selected-accent: 0;
+    in-out property <bool> setting-autoplay-next: true;
+    in-out property <bool> setting-hwdec: true;
+    in-out property <bool> setting-nsfw: false;
+    in-out property <string> setting-doh: "cloudflare";
+    in-out property <string> setting-profile: "Default";
+    in-out property <string> setting-layout: "Auto";
+    in-out property <string> setting-sub-size: "42";
+    in-out property <bool> show-setup: false;
+    in-out property <string> player-engine-label: "libmpv";
+    in-out property <string> repo-url-input: "";
+    in-out property <[PluginItem]> available-plugins: [];
+    in-out property <[string]> installed-plugins: [];
+
+    // Detail View
+    in-out property <string> detail-name: "";
+    in-out property <string> detail-provider: "";
+    in-out property <string> detail-type: "";
+    in-out property <string> detail-year: "";
+    in-out property <string> detail-plot: "";
+    in-out property <bool> detail-bookmarked: false;
+    in-out property <image> detail-poster;
+    in-out property <[EpisodeItem]> detail-episodes: [];
+
+    // Player Bar
+    in-out property <bool> player-active: false;
+    in-out property <bool> player-playing: false;
+    in-out property <string> player-title: "";
+    in-out property <string> player-time-text: "00:00 / 00:00";
+    in-out property <float> player-progress: 0.0; // 0.0 .. 1.0
+    in-out property <float> player-volume: 100.0;
+    in-out property <string> player-speed-text: "1.0x";
+    in-out property <string> player-resize-text: "Fit";
+    in-out property <bool> has-prev-episode: false;
+    in-out property <bool> has-next-episode: false;
+    in-out property <[LinkItem]> player-links: [];
+    in-out property <int> active-link-index: 0;
+    in-out property <bool> player-controls-visible: true;
+    in-out property <bool> player-locked: false;
+    in-out property <bool> player-show-scrim: false;
+    in-out property <bool> player-speed-up: false;
+    in-out property <bool> player-buffering: false;
+    in-out property <string> player-resolution: "";
+    in-out property <string> player-meta-line: "";
+    in-out property <string> player-position-text: "00:00";
+    in-out property <string> player-duration-text: "00:00";
+    in-out property <float> player-buffered-progress: 0.0;
+    in-out property <float> player-brightness: 1.0;
+    in-out property <bool> player-compressor: false;
+    in-out property <bool> player-show-volume-bar: false;
+    in-out property <bool> player-show-brightness-bar: false;
+    in-out property <string> player-seek-indicator: "";
+    in-out property <int> player-active-episode-index: -1;
+
+    // Toast
+    in-out property <string> toast-message: "";
+
+    // Callbacks
+    callback select-provider(string);
+    callback open-detail(string, string); // provider, url
+    callback close-detail();
+    callback run-search(string);
+    callback play-episode(string, string); // provider, episode_data
+    callback toggle-bookmark();
+    callback add-repo(string);
+    callback install-plugin(string, string, string); // internal_name, url, sha256
+    callback uninstall-plugin(string);
+    callback player-toggle-play();
+    callback player-stop();
+    callback player-seek-delta(int); // delta seconds
+    callback player-seek-fraction(float);
+    callback player-set-volume(int);
+    callback player-select-link(int);
+    callback player-cycle-speed();
+    callback player-cycle-audio();
+    callback player-cycle-subtitle();
+    callback select-theme(int);
+    callback select-accent(int);
+    callback select-library-filter(int);
+    callback toggle-setting(string);
+    callback export-backup();
+    callback import-backup();
+    callback download-episode(string, string, string); // provider, data, filename
+    callback player-prev-episode();
+    callback player-next-episode();
+    callback player-cycle-resize();
+    callback player-toggle-fullscreen();
+    callback player-toggle-mute();
+    callback player-set-speed(float);
+    callback player-skip-op();
+    callback player-toggle-compressor();
+    callback player-toggle-lock();
+    callback player-user-interaction();
+    callback player-video-clicked();
+    callback player-hold-speed-start();
+    callback player-hold-speed-end();
+    callback player-select-episode(int);
+    callback player-swipe-volume(float);
+    callback player-swipe-brightness(float);
+    callback player-swipe-seek-preview(int);
+    callback player-swipe-seek-commit(int);
+    callback player-wheel-volume(int);
+    callback complete-setup();
+    callback redo-setup();
+
+    forward-focus: key-scope;
+
+    key-scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && player-active {
+                root.player-stop();
+                return accept;
+            }
+            if event.text == Key.Escape && showing-detail {
+                showing-detail = false;
+                return accept;
+            }
+            if player-active {
+                if event.text == " " {
+                    root.player-toggle-play();
+                    return accept;
+                }
+                if event.text == Key.LeftArrow {
+                    root.player-seek-delta(-10);
+                    return accept;
+                }
+                if event.text == Key.RightArrow || event.text == "l" || event.text == "L" {
+                    root.player-seek-delta(10);
+                    return accept;
+                }
+                if event.text == "j" || event.text == "J" {
+                    root.player-seek-delta(-10);
+                    return accept;
+                }
+                if event.text == "m" || event.text == "M" {
+                    root.player-toggle-mute();
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.player-wheel-volume(5);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.player-wheel-volume(-5);
+                    return accept;
+                }
+            }
+            if event.text == "f" || event.text == "F" {
+                root.player-toggle-fullscreen();
+                return accept;
+            }
+            if event.text == "1" { showing-detail = false; active-tab = 0; return accept; }
+            if event.text == "2" { showing-detail = false; active-tab = 1; return accept; }
+            if event.text == "3" { showing-detail = false; active-tab = 2; return accept; }
+            if event.text == "4" { showing-detail = false; active-tab = 3; return accept; }
+            if event.text == "5" { showing-detail = false; active-tab = 4; return accept; }
+            reject
+        }
+
+    HorizontalLayout {
+        // Left Navigation Rail (hidden during in-window video playback)
+        if !player-active : Rectangle {
+            width: 80px;
+            background: Theme.nav-bg;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                padding-top: 16px;
+                padding-bottom: 16px;
+                alignment: start;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 12px;
+                        background: @linear-gradient(135deg, #3d50fa 0%, #6200ea 100%);
+                        Text {
+                            text: "RS";
+                            color: #ffffff;
+                            font-size: 16px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { height: 6px; }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavButton {
+                        icon-path: "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z";
+                        label: "Home";
+                        active: !showing-detail && active-tab == 0;
+                        clicked => { showing-detail = false; active-tab = 0; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    NavButton {
+                        icon-path: "M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+                        label: "Search";
+                        active: !showing-detail && active-tab == 1;
+                        clicked => { showing-detail = false; active-tab = 1; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    NavButton {
+                        icon-path: "M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z";
+                        label: "Library";
+                        active: !showing-detail && active-tab == 2;
+                        clicked => { showing-detail = false; active-tab = 2; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    NavButton {
+                        icon-path: "M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z";
+                        label: "Downloads";
+                        active: !showing-detail && active-tab == 3;
+                        clicked => { showing-detail = false; active-tab = 3; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    NavButton {
+                        icon-path: "M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z";
+                        label: "Settings";
+                        active: !showing-detail && active-tab == 4;
+                        clicked => { showing-detail = false; active-tab = 4; }
+                    }
+                }
+            }
+        }
+
+        // Main Content + Optional Bottom Player Bar
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            if player-active : CloudStreamPlayer {
+                vertical-stretch: 1;
+                playing: player-playing;
+                buffering: player-buffering;
+                controls-visible <=> player-controls-visible;
+                locked: player-locked;
+                show-scrim: player-show-scrim;
+                speed-up-active: player-speed-up;
+                title: player-title;
+                resolution-text: player-resolution;
+                meta-line: player-meta-line;
+                overview: detail-plot;
+                position-text: player-position-text;
+                duration-text: player-duration-text;
+                progress <=> player-progress;
+                buffered-progress: player-buffered-progress;
+                volume: player-volume;
+                brightness: player-brightness;
+                speed-text: player-speed-text;
+                resize-text: player-resize-text;
+                compressor-enabled: player-compressor;
+                show-volume-bar: player-show-volume-bar;
+                show-brightness-bar: player-show-brightness-bar;
+                seek-indicator-text: player-seek-indicator;
+                links: player-links;
+                active-link-index: active-link-index;
+                episodes: detail-episodes;
+                active-episode-index: player-active-episode-index;
+                has-next-episode: has-next-episode;
+
+                back-clicked => { root.player-stop(); }
+                toggle-play => { root.player-toggle-play(); }
+                seek-delta(d) => { root.player-seek-delta(d); }
+                seek-fraction(f) => { root.player-seek-fraction(f); }
+                skip-op => { root.player-skip-op(); }
+                next-episode => { root.player-next-episode(); }
+                select-episode(idx) => { root.player-select-episode(idx); }
+                select-link(idx) => { root.player-select-link(idx); }
+                cycle-resize => { root.player-cycle-resize(); }
+                set-speed(s) => { root.player-set-speed(s); }
+                cycle-audio => { root.player-cycle-audio(); }
+                cycle-subtitle => { root.player-cycle-subtitle(); }
+                toggle-compressor => { root.player-toggle-compressor(); }
+                toggle-lock => { root.player-toggle-lock(); }
+                user-interaction => { root.player-user-interaction(); }
+                video-clicked => { root.player-video-clicked(); }
+                wheel-volume(d) => { root.player-wheel-volume(d); }
+                hold-speed-start => { root.player-hold-speed-start(); }
+                hold-speed-end => { root.player-hold-speed-end(); }
+                swipe-volume(v) => { root.player-swipe-volume(v); }
+                swipe-brightness(b) => { root.player-swipe-brightness(b); }
+                swipe-seek-preview(s) => { root.player-swipe-seek-preview(s); }
+                swipe-seek-commit(s) => { root.player-swipe-seek-commit(s); }
+            }
+
+            if !player-active : ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    padding-bottom: 32px;
+                    alignment: start;
+
+                    // DETAIL VIEW
+                    if showing-detail : VerticalLayout {
+                        padding: 28px;
+                        spacing: 20px;
+
+                        HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                icon-path: "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z";
+                                label: "Back";
+                                clicked => { root.close-detail(); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 24px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 176px;
+                                height: 264px;
+                                border-radius: 12px;
+                                background: @linear-gradient(150deg, #3d50fa44 0%, #161616 100%);
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+                                if detail-poster.width > 0 : Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: detail-poster;
+                                    image-fit: cover;
+                                }
+                                if detail-poster.width == 0 : Text {
+                                    text: detail-type;
+                                    color: Theme.muted;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 12px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Pill { label: detail-provider; bg-color: Theme.primary; fg-color: #ffffff; }
+                                    Pill { label: detail-type; }
+                                    if detail-year != "" : Pill { label: detail-year; }
+                                }
+
+                                Text {
+                                    text: detail-name;
+                                    color: Theme.text;
+                                    font-size: 28px;
+                                    font-weight: 800;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: detail-plot != "" ? detail-plot : "No synopsis available.";
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    if detail-episodes.length > 0 : ActionButton {
+                                        icon-path: "M8 5v14l11-7z";
+                                        label: "Play";
+                                        primary: true;
+                                        clicked => { root.play-episode(detail-provider, detail-episodes[0].data); }
+                                    }
+                                    ActionButton {
+                                        label: detail-bookmarked ? "In Library" : "+ Add to Library";
+                                        clicked => { root.toggle-bookmark(); }
+                                    }
+                                    if detail-episodes.length > 0 : ActionButton {
+                                        label: "Download";
+                                        clicked => { root.download-episode(detail-provider, detail-episodes[0].data, detail-name + ".mp4"); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "Episodes (" + detail-episodes.length + ")";
+                            color: Theme.text;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        VerticalLayout {
+                            spacing: 10px;
+                            for ep in detail-episodes : Rectangle {
+                                height: 64px;
+                                border-radius: 10px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 3px;
+                                        Text {
+                                            text: ep.name;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: ep.subtitle;
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ActionButton {
+                                            icon-path: "M8 5v14l11-7z";
+                                            label: "Play";
+                                            primary: true;
+                                            clicked => { root.play-episode(detail-provider, ep.data); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 0: HOME
+                    if !showing-detail && active-tab == 0 : VerticalLayout {
+                        spacing: 16px;
+
+                        // Hero Banner
+                        Rectangle {
+                            height: 310px;
+                            clip: true;
+                            background: @linear-gradient(180deg, Theme.elevated 0%, Theme.surface 55%, Theme.bg 100%);
+
+                            if has-hero && hero-item.poster.width > 0 : Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: hero-item.poster;
+                                image-fit: cover;
+                                opacity: 0.35;
+                            }
+
+                            Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: @linear-gradient(180deg, Theme.bg.transparentize(0.8) 0%, Theme.bg.transparentize(0.2) 62%, Theme.bg 100%);
+                            }
+
+                            VerticalLayout {
+                                padding: 32px;
+                                alignment: end;
+                                spacing: 10px;
+
+                                if has-hero : HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Pill { label: hero-item.api_name; bg-color: Theme.primary; fg-color: Theme.on-primary; }
+                                    Pill { label: hero-item.media_type; bg-color: Theme.ongoing; fg-color: #ffffff; }
+                                    if hero-item.year != "" : Pill { label: hero-item.year; }
+                                }
+
+                                Text {
+                                    text: has-hero ? hero-item.name : "RustStream";
+                                    color: Theme.text;
+                                    font-size: 34px;
+                                    font-weight: 800;
+                                }
+
+                                Text {
+                                    text: has-hero
+                                        ? "Powered by RustStream Core · Extensions, SQLite Library, DoH Networking & libmpv Playback."
+                                        : "Install a WASM extension or select a provider to load your home feed.";
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+
+                                if has-hero : HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    ActionButton {
+                                        icon-path: "M8 5v14l11-7z";
+                                        label: "Watch Now";
+                                        primary: true;
+                                        clicked => { root.open-detail(hero-item.api_name, hero-item.url); }
+                                    }
+                                    ActionButton {
+                                        icon-path: "M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z";
+                                        label: "Details";
+                                        clicked => { root.open-detail(hero-item.api_name, hero-item.url); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Provider Chips
+                        if providers.length > 0 : HorizontalLayout {
+                            padding-left: 32px;
+                            padding-right: 32px;
+                            spacing: 8px;
+                            alignment: start;
+                            for p in providers : Rectangle {
+                                height: 32px;
+                                border-radius: 16px;
+                                border-width: 1px;
+                                border-color: p.name == active-provider ? Theme.primary : Theme.border;
+                                background: p.name == active-provider ? Theme.primary : Theme.surface;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: p.name;
+                                        color: p.name == active-provider ? #ffffff : Theme.muted;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-provider(p.name); }
+                                }
+                            }
+                        }
+
+                        // Home Carousels
+                        for row in home-rows : VerticalLayout {
+                            padding-left: 32px;
+                            padding-right: 32px;
+                            padding-top: 8px;
+                            spacing: 12px;
+
+                            Text {
+                                text: row.name;
+                                color: Theme.text;
+                                font-size: 18px;
+                                font-weight: 700;
+                            }
+
+                            ScrollView {
+                                height: 284px;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    for card in row.cards : PosterCard {
+                                        card: card;
+                                        clicked => { root.open-detail(card.api_name, card.url); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 1: SEARCH
+                    if !showing-detail && active-tab == 1 : VerticalLayout {
+                        padding: 28px;
+                        spacing: 20px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 42px;
+                                text <=> search-query;
+                                placeholder-text: "Search movies, series, anime...";
+                                accepted(txt) => { root.run-search(txt); }
+                            }
+                            ActionButton {
+                                label: "Search";
+                                primary: true;
+                                clicked => { root.run-search(search-query); }
+                            }
+                        }
+
+                        if search-results.length == 0 : Text {
+                            text: "Type a query to search across all active providers.";
+                            color: Theme.muted;
+                            font-size: 14px;
+                        }
+
+                        if search-results.length > 0 : ScrollView {
+                            height: 540px;
+                            HorizontalLayout {
+                                spacing: 16px;
+                                alignment: start;
+                                for card in search-results : PosterCard {
+                                    card: card;
+                                    clicked => { root.open-detail(card.api_name, card.url); }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 2: LIBRARY
+                    if !showing-detail && active-tab == 2 : VerticalLayout {
+                        padding: 28px;
+                        spacing: 16px;
+
+                        Text {
+                            text: "Library";
+                            color: Theme.text;
+                            font-size: 24px;
+                            font-weight: 800;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            for cat[idx] in ["All", "Watching", "Completed", "On Hold", "Dropped", "Plan to Watch"] : Rectangle {
+                                height: 30px;
+                                border-radius: 15px;
+                                background: library-filter == idx ? Theme.primary : Theme.surface;
+                                border-width: 1px;
+                                border-color: library-filter == idx ? Theme.primary : Theme.border;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: cat;
+                                        color: library-filter == idx ? Theme.on-primary : Theme.muted;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-library-filter(idx); }
+                                }
+                            }
+                        }
+
+                        if bookmarks.length == 0 : Text {
+                            text: "Your bookmarked titles will appear here.";
+                            color: Theme.muted;
+                            font-size: 14px;
+                        }
+
+                        if bookmarks.length > 0 : ScrollView {
+                            height: 300px;
+                            HorizontalLayout {
+                                spacing: 16px;
+                                alignment: start;
+                                for card in bookmarks : PosterCard {
+                                    card: card;
+                                    clicked => { root.open-detail(card.api_name, card.url); }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 3: DOWNLOADS
+                    if !showing-detail && active-tab == 3 : VerticalLayout {
+                        padding: 28px;
+                        spacing: 16px;
+
+                        Text {
+                            text: "Downloads";
+                            color: Theme.text;
+                            font-size: 24px;
+                            font-weight: 800;
+                        }
+
+                        Rectangle {
+                            border-radius: 12px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                if downloads.length == 0 : Text {
+                                    text: "No active or completed downloads.";
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                }
+                                for d in downloads : HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: d.url; color: Theme.text; font-size: 13px; font-weight: 600; }
+                                    Text { text: d.status; color: Theme.muted; font-size: 12px; }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 4: SETTINGS & EXTENSIONS
+                    if !showing-detail && active-tab == 4 : VerticalLayout {
+                        padding: 28px;
+                        spacing: 18px;
+
+                        Text {
+                            text: "Settings & Extensions";
+                            color: Theme.text;
+                            font-size: 24px;
+                            font-weight: 800;
+                        }
+
+                        Rectangle {
+                            border-radius: 12px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 14px;
+
+                                VerticalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Theme & Accent"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        for t[idx] in ["Dark", "Gray", "AMOLED", "Light", "System", "Dracula", "Lavender", "Silent Blue"] : Rectangle {
+                                            height: 28px;
+                                            border-radius: 14px;
+                                            background: selected-theme == idx ? Theme.primary : Theme.elevated;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                Text {
+                                                    text: t;
+                                                    color: selected-theme == idx ? Theme.on-primary : Theme.text;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.select-theme(idx); }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        for a[idx] in [
+                                            { name: "Blue", color: #3d50fa },
+                                            { name: "Yellow", color: #f5c518 },
+                                            { name: "Pink", color: #c2185b },
+                                            { name: "Orange", color: #e65100 },
+                                            { name: "Green", color: #15733e },
+                                            { name: "Purple", color: #651fff },
+                                            { name: "Red", color: #d32f2f },
+                                            { name: "Teal", color: #00796b },
+                                        ] : Rectangle {
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 13px;
+                                            background: a.color;
+                                            border-width: selected-accent == idx ? 2px : 0px;
+                                            border-color: Theme.text;
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.select-accent(idx); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "Autoplay Next Episode"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "Automatically advance to next episode"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    ActionButton {
+                                        label: setting-autoplay-next ? "On" : "Off";
+                                        primary: setting-autoplay-next;
+                                        clicked => { root.toggle-setting("autoplay"); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "Hardware Decoding (hwdec)"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "GPU video decode with software fallback"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    ActionButton {
+                                        label: setting-hwdec ? "On" : "Off";
+                                        primary: setting-hwdec;
+                                        clicked => { root.toggle-setting("hwdec"); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "NSFW Providers"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "Show adult providers in catalog"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    ActionButton {
+                                        label: setting-nsfw ? "On" : "Off";
+                                        primary: setting-nsfw;
+                                        clicked => { root.toggle-setting("nsfw"); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "DNS over HTTPS"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "Encrypted DNS resolver for provider requests"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    ActionButton {
+                                        label: setting-doh;
+                                        clicked => { root.toggle-setting("doh"); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "Profile & Layout"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "Active local profile and desktop/TV layout"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionButton {
+                                            label: "Profile: " + setting-profile;
+                                            clicked => { root.toggle-setting("profile"); }
+                                        }
+                                        ActionButton {
+                                            label: "Layout: " + setting-layout;
+                                            clicked => { root.toggle-setting("layout"); }
+                                        }
+                                        ActionButton {
+                                            label: "Sub: " + setting-sub-size + "px";
+                                            clicked => { root.toggle-setting("subsize"); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "Backup & Setup"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "Export/import ruststream-backup.json or re-run setup wizard"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionButton {
+                                            label: "Export";
+                                            clicked => { root.export-backup(); }
+                                        }
+                                        ActionButton {
+                                            label: "Import";
+                                            clicked => { root.import-backup(); }
+                                        }
+                                        ActionButton {
+                                            label: "Redo Setup";
+                                            clicked => { root.redo-setup(); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "Playback Engine"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "PlayerBackend (libmpv + SQLite Resume)"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    Pill { label: player-engine-label; }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: "Storage"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: "SQLite (ruststream.db)"; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    Pill { label: "Ready"; }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "Add Extension Repository (GitHub / repo.json)";
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 42px;
+                                text <=> repo-url-input;
+                                placeholder-text: "https://github.com/owner/repo";
+                                accepted(txt) => { root.add-repo(txt); }
+                            }
+                            ActionButton {
+                                label: "Add Repo";
+                                primary: true;
+                                clicked => { root.add-repo(repo-url-input); }
+                            }
+                        }
+
+                        if available-plugins.length > 0 : Rectangle {
+                            border-radius: 12px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                for plug in available-plugins : HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: plug.name; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                            Pill { label: plug.is_cs3 ? ".cs3" : ".wasm"; }
+                                        }
+                                        Text { text: "v" + plug.version + " · " + plug.language; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    if plug.installed : ActionButton {
+                                        label: "Uninstall";
+                                        clicked => { root.uninstall-plugin(plug.internal_name); }
+                                    }
+                                    if !plug.installed : ActionButton {
+                                        label: "Install";
+                                        primary: true;
+                                        clicked => { root.install-plugin(plug.internal_name, plug.url, plug.sha256); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "Installed Providers";
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                        }
+
+                        Rectangle {
+                            border-radius: 12px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                if providers.length == 0 : Text {
+                                    text: "No providers loaded.";
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                }
+                                for p in providers : HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        Text { text: p.name; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                        Text { text: p.main_url + " · " + p.lang; color: Theme.muted; font-size: 12px; }
+                                    }
+                                    ActionButton {
+                                        label: "Uninstall";
+                                        clicked => { root.uninstall-plugin(p.name); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // First-run Setup Wizard Overlay
+    if show-setup : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg.transparentize(0.12);
+
+        Rectangle {
+            width: 520px;
+            height: 360px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.primary;
+
+            VerticalLayout {
+                padding: 28px;
+                spacing: 16px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Welcome to RustStream";
+                        color: Theme.text;
+                        font-size: 22px;
+                        font-weight: 800;
+                    }
+                    Text {
+                        text: "Choose your theme and defaults. You can add extension repositories anytime in Settings.";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    for t[idx] in ["Dark", "Gray", "AMOLED", "Light", "System"] : Rectangle {
+                        height: 30px;
+                        border-radius: 15px;
+                        background: selected-theme == idx ? Theme.primary : Theme.elevated;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text {
+                                text: t;
+                                color: selected-theme == idx ? Theme.on-primary : Theme.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-theme(idx); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    ActionButton {
+                        label: "DoH: " + setting-doh;
+                        clicked => { root.toggle-setting("doh"); }
+                    }
+                    ActionButton {
+                        label: "Get Started";
+                        primary: true;
+                        clicked => { root.complete-setup(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Toast overlay
+    if toast-message != "" : Rectangle {
+        x: parent.width - self.width - 24px;
+        y: parent.height - (player-active ? 110px : 24px) - self.height;
+        width: 320px;
+        height: 44px;
+        border-radius: 10px;
+        background: Theme.elevated;
+        border-width: 1px;
+        border-color: Theme.primary;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            Text {
+                text: toast-message;
+                color: Theme.text;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    }
+}

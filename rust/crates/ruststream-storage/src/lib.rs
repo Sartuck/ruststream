@@ -1,3 +1,9 @@
+pub mod settings;
+pub use settings::{
+    AccentColor, AppLayout, BaseTheme, PlayerResize, Settings, CURRENT_SETTINGS_VERSION,
+    SETTINGS_STORAGE_KEY,
+};
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -274,6 +280,20 @@ impl Storage {
             )
             .optional()
             .map_err(db_err)
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        self.get_setting(SETTINGS_STORAGE_KEY)
+            .ok()
+            .flatten()
+            .map(|raw| Settings::from_json_migrated(&raw))
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), RustStreamError> {
+        let json = serde_json::to_string(settings)
+            .map_err(|e| RustStreamError::Parse(format!("serialize settings: {e}")))?;
+        self.set_setting(SETTINGS_STORAGE_KEY, &json)
     }
 
     // shortcut: stored plaintext in SQLite; encrypt with OS keyring / SQLCipher before shipping auth tokens to users.
