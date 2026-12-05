@@ -863,17 +863,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_add_repo(move |url| {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::AddRepo { url: url.into() },
-                false,
-                Some("Repository loaded".into()),
-            );
+            let raw: String = url.into();
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_toast_message("Please enter a repository URL".into());
+                }
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_toast_message("Loading repository...".into());
+            }
+            let h_c = h.clone();
+            let ctrl_cc = Arc::clone(&ctrl_c);
+            let http_cc = http_c.clone();
+            let cache_cc = Arc::clone(&cache_c);
+            let sess_cc = Arc::clone(&sess_c);
+            let weak_c = weak.clone();
+            h.spawn(async move {
+                match ctrl_cc.dispatch(AppEvent::AddRepo { url: trimmed }).await {
+                    Ok(state) => {
+                        let count = state.available_plugins.len();
+                        let link_idx = {
+                            let mut s = sess_cc.lock().unwrap();
+                            s.last_state = state.clone();
+                            s.active_link_index
+                        };
+                        spawn_missing_posters(&h_c, &http_cc, &cache_cc, &sess_cc, &weak_c, &state);
+                        let cache_ui = Arc::clone(&cache_cc);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_c.upgrade() {
+                                sync_state_to_ui(&ui, &state, &cache_ui, false, link_idx);
+                                ui.set_repo_url_input("".into());
+                                ui.set_toast_message(
+                                    format!("Repository loaded ({count} plugin(s))").into(),
+                                );
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("Add repo failed: {err}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_c.upgrade() {
+                                ui.set_toast_message(msg.into());
+                            }
+                        });
+                    }
+                }
+            });
         });
     }
 
@@ -1483,315 +1520,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         });
     }
-    {
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_select_library_filter(move |idx| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_library_filter(idx);
-                let (last_state, link_idx) = {
-                    let s = sess_c.lock().unwrap();
-                    (s.last_state.clone(), s.active_link_index)
-                };
-                sync_state_to_ui(&ui, &last_state, &cache_c, false, link_idx);
-            }
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_toggle_setting(move |key| {
-            let mut settings = sess_c.lock().unwrap().last_state.settings.clone();
-            match key.as_str() {
-                "autoplay" => settings.autoplay_next = !settings.autoplay_next,
-                "hwdec" => settings.hwdec = !settings.hwdec,
-                "nsfw" => settings.nsfw_enabled = !settings.nsfw_enabled,
-                "doh" => {
-                    settings.doh_provider = match settings.doh_provider.as_str() {
-                        "cloudflare" => "google".into(),
-                        "google" => "quad9".into(),
-                        _ => "cloudflare".into(),
-                    };
-                }
-                "profile" => {
-                    settings.active_profile = match settings.active_profile.as_str() {
-                        "Default" => "Kids".into(),
-                        "Kids" => "Guest".into(),
-                        _ => "Default".into(),
-                    };
-                }
-                "layout" => {
-                    settings.layout = match settings.layout {
-                        AppLayout::Auto => AppLayout::Desktop,
-                        AppLayout::Desktop => AppLayout::Tv,
-                        AppLayout::Tv => AppLayout::Auto,
-                    };
-                }
-                "subsize" => {
-                    settings.sub_font_size = match settings.sub_font_size {
-                        42 => 52,
-                        52 => 32,
-                        _ => 42,
-                    };
-                }
-                _ => return,
-            }
-            if let Some(ui) = weak.upgrade() {
-                apply_theme(&ui, &settings);
-            }
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::UpdateSettings { settings },
-                false,
-                None,
-            );
-        });
-    }
-    {
-        let ctrl_c = Arc::clone(&ctrl);
-        let weak = ui.as_weak();
-        ui.on_export_backup(move || {
-            let path = app_data_dir().join("ruststream-backup.json");
-            let msg = match ctrl_c.storage().export_backup() {
-                Ok(json) => match std::fs::write(&path, json) {
-                    Ok(()) => format!("Exported backup to {}", path.display()),
-                    Err(e) => format!("Backup write failed: {e}"),
-                },
-                Err(e) => format!("Backup export failed: {e}"),
-            };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_toast_message(msg.into());
-            }
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_import_backup(move || {
-            let path = app_data_dir().join("ruststream-backup.json");
-            match std::fs::read_to_string(&path) {
-                Ok(json) => {
-                    if let Err(e) = ctrl_c.storage().import_backup(&json) {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.set_toast_message(format!("Import failed: {e}").into());
-                        }
-                        return;
-                    }
-                    let settings = ctrl_c.storage().load_settings();
-                    if let Some(ui) = weak.upgrade() {
-                        apply_theme(&ui, &settings);
-                    }
-                    dispatch_async(
-                        &h,
-                        &ctrl_c,
-                        &http_c,
-                        &cache_c,
-                        weak.clone(),
-                        &sess_c,
-                        AppEvent::UpdateSettings { settings },
-                        false,
-                        Some("Backup restored".into()),
-                    );
-                }
-                Err(e) => {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.set_toast_message(format!("No backup found: {e}").into());
-                    }
-                }
-            }
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_download_episode(move |provider, url, filename| {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::StartDownload {
-                    provider: provider.into(),
-                    url: url.into(),
-                    filename: filename.into(),
-                },
-                false,
-                Some("Download complete".into()),
-            );
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_player_prev_episode(move || {
-            let next_ep = {
-                let mut s = sess_c.lock().unwrap();
-                let Some(idx) = s.active_episode_index.filter(|&i| i > 0) else {
-                    return;
-                };
-                let new_idx = idx - 1;
-                let Some(d) = &s.last_state.detail else { return; };
-                let Some(ep) = d.episodes.get(new_idx) else { return; };
-                let res = (d.api_name.clone(), ep.data.clone(), new_idx, d.episodes.len());
-                s.active_episode_index = Some(new_idx);
-                s.active_episode_data = res.1.clone();
-                res
-            };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_has_prev_episode(next_ep.2 > 0);
-                ui.set_has_next_episode(next_ep.2 + 1 < next_ep.3);
-            }
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::PlayEpisode {
-                    provider: next_ep.0,
-                    data: next_ep.1,
-                },
-                false,
-                None,
-            );
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_player_next_episode(move || {
-            let next_ep = {
-                let mut s = sess_c.lock().unwrap();
-                let Some(idx) = s.active_episode_index else { return; };
-                let new_idx = idx + 1;
-                let Some(d) = &s.last_state.detail else { return; };
-                let Some(ep) = d.episodes.get(new_idx) else { return; };
-                let res = (d.api_name.clone(), ep.data.clone(), new_idx, d.episodes.len());
-                s.active_episode_index = Some(new_idx);
-                s.active_episode_data = res.1.clone();
-                res
-            };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_has_prev_episode(next_ep.2 > 0);
-                ui.set_has_next_episode(next_ep.2 + 1 < next_ep.3);
-            }
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::PlayEpisode {
-                    provider: next_ep.0,
-                    data: next_ep.1,
-                },
-                false,
-                None,
-            );
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_player_cycle_speed(move || {
-            const SPEEDS: [f32; 6] = [1.0, 1.25, 1.5, 2.0, 0.5, 0.75];
-            let cur = sess_c.lock().unwrap().last_state.playback.speed;
-            let idx = SPEEDS
-                .iter()
-                .position(|&s| (s - cur).abs() < 0.05)
-                .map(|i| (i + 1) % SPEEDS.len())
-                .unwrap_or(0);
-            let next = SPEEDS[idx];
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::SetSpeed { speed: next },
-                false,
-                Some(format!("Speed: {next}x")),
-            );
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_player_cycle_audio(move || {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::CycleAudio,
-                false,
-                Some("Cycled audio track".into()),
-            );
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_player_cycle_subtitle(move || {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::CycleSubtitle,
-                false,
-                Some("Cycled subtitle track".into()),
-            );
-        });
-    }
-
     {
         let h = rt_handle.clone();
         let ctrl_c = Arc::clone(&ctrl);

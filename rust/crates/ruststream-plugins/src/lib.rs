@@ -125,7 +125,18 @@ impl PluginManager {
         let mut last_err = RustStreamError::Parse("no repo URL candidates".into());
         for candidate in resolve_repo_url_candidates(url) {
             match self.fetch_repo(http, &candidate).await {
-                Ok(repo) => return Ok(repo),
+                Ok(mut repo) => {
+                    if let Ok(base) = Url::parse(&candidate) {
+                        for list_url in &mut repo.plugin_lists {
+                            if Url::parse(list_url).is_err() {
+                                if let Ok(joined) = base.join(list_url) {
+                                    *list_url = joined.to_string();
+                                }
+                            }
+                        }
+                    }
+                    return Ok(repo);
+                }
                 Err(e) => last_err = e,
             }
         }

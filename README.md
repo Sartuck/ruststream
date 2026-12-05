@@ -36,6 +36,7 @@ RustStream is an extension-based multimedia player with tracking support (a full
 - Desktop, Phone, and TV support
 - Chromecast
 - Sandboxed WebAssembly extension system for personal customization
+- Other cool stuff
 
 ## Building & Testing (Rust)
 

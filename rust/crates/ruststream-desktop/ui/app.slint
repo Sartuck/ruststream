@@ -80,6 +80,7 @@ component ActionButton inherits Rectangle {
     in property <string> icon-path: "";
     in property <bool> primary: false;
     callback clicked();
+    horizontal-stretch: 0;
     height: 38px;
     border-radius: 19px;
     background: primary ? (ta.has-hover ? Theme.primary-dark : Theme.primary) : (ta.has-hover ? Theme.border : Theme.elevated);
@@ -1359,22 +1360,21 @@ export component AppWindow inherits Window {
     if toast-message != "" : Rectangle {
         x: parent.width - self.width - 24px;
         y: parent.height - (player-active ? 110px : 24px) - self.height;
-        width: 320px;
-        height: 44px;
+        width: 420px;
+        min-height: 44px;
         border-radius: 10px;
         background: Theme.elevated;
         border-width: 1px;
         border-color: Theme.primary;
         HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 14px;
+            padding: 12px;
             Text {
                 text: toast-message;
                 color: Theme.text;
                 font-size: 12px;
                 font-weight: 600;
                 vertical-alignment: center;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
     }
