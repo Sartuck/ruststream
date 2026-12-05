@@ -538,7 +538,6 @@ async fn execute_host_http(
 }
 
 struct HostData {
-    _http: HttpClient,
     policy: HostHttpPolicy,
     limits: StoreLimits,
     challenge_solver: Arc<dyn ChallengeSolver>,
@@ -749,7 +748,7 @@ impl WasmPlugin {
 
     pub async fn from_bytes_async_with_solver(
         bytes: &[u8],
-        http: HttpClient,
+        _http: HttpClient,
         policy: HostHttpPolicy,
         challenge_solver: Arc<dyn ChallengeSolver>,
     ) -> Result<Self, RustStreamError> {
@@ -770,7 +769,6 @@ impl WasmPlugin {
         let mut store = Store::new(
             &engine,
             HostData {
-                _http: http,
                 policy,
                 limits,
                 challenge_solver,
