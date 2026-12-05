@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use async_trait::async_trait;
-use ruststream_core::api::{MainApi, MainPageRequest, ProviderInfo};
+use ruststream_core::api::{LinkEvent, LinkSink, MainApi, MainPageRequest, ProviderInfo};
 use ruststream_core::error::RustStreamError;
 use ruststream_core::models::{
-    Episode, ExtractorLink, HomePageList, HomePageResponse, LoadResponse, SearchResponse, TvType,
+    Episode, ExtractorLink, HomePageList, HomePageResponse, LoadResponse, SearchResponse,
+    SubtitleFile, TvType,
 };
 use ruststream_core::utils::fix_url;
 use ruststream_http::client::{HttpClient, HttpConfig};
@@ -51,6 +53,10 @@ pub struct LinksSpec {
     pub link_attr: Option<String>,
     pub is_m3u8: bool,
     pub quality: Option<u32>,
+    pub referer: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub subtitle_selector: Option<String>,
+    pub subtitle_attr: Option<String>,
 }
 
 /// Tier 1 declarative provider specification (JSON).
@@ -61,6 +67,8 @@ pub struct DeclarativeSpec {
     pub name: String,
     pub main_url: String,
     pub lang: String,
+    #[serde(default)]
+    pub allow_lan: bool,
     #[serde(default)]
     pub tv_types: Vec<TvType>,
     #[serde(default)]
@@ -166,8 +174,9 @@ fn extract_from_el(el: ElementRef<'_>, selector: &str, attr: Option<&str>) -> Op
 }
 
 fn render_template(tpl: &str, main_url: &str, query: &str, page: u32) -> String {
+    let encoded_query: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     tpl.replace("{mainUrl}", main_url.trim_end_matches('/'))
-        .replace("{query}", query)
+        .replace("{query}", &encoded_query)
         .replace("{page}", &page.to_string())
 }
 
@@ -343,13 +352,22 @@ impl MainApi for DeclarativeProvider {
 
     async fn load_links(&self, data: &str) -> Result<Vec<ExtractorLink>, RustStreamError> {
         let links_spec = self.spec.load_links.clone().unwrap_or_default();
+        let apply_meta = |mut link: ExtractorLink| {
+            if let Some(ref r) = links_spec.referer {
+                link.referer = r.clone();
+            }
+            if !links_spec.headers.is_empty() {
+                link.headers.extend(links_spec.headers.clone());
+            }
+            link
+        };
         let Some(ref sel_str) = links_spec.link_selector else {
-            return Ok(vec![ExtractorLink::new(
+            return Ok(vec![apply_meta(ExtractorLink::new(
                 &self.spec.name,
                 links_spec.quality.map(|q| format!("{q}p")).unwrap_or_else(|| "Direct".into()),
                 data,
                 links_spec.is_m3u8,
-            )]);
+            ))]);
         };
         let html = self.http.get_text(data, None).await?;
         let doc = Html::parse_document(&html);
@@ -358,22 +376,69 @@ impl MainApi for DeclarativeProvider {
         let mut out = Vec::new();
         for el in doc.select(&sel) {
             if let Some(raw) = el.value().attr(attr) {
-                let Ok(url) = fix_url(&self.spec.main_url, raw) else {
-                    continue;
-                };
-                let mut link = ExtractorLink::new(
-                    &self.spec.name,
-                    links_spec.quality.map(|q| format!("{q}p")).unwrap_or_else(|| "Stream".into()),
-                    url,
-                    links_spec.is_m3u8,
-                );
-                if let Some(q) = links_spec.quality {
-                    link.quality = q;
+                if let Ok(fixed) = fix_url(data, raw) {
+                    let mut link = ExtractorLink::new(
+                        &self.spec.name,
+                        links_spec.quality.map(|q| format!("{q}p")).unwrap_or_else(|| "Direct".into()),
+                        fixed,
+                        links_spec.is_m3u8,
+                    );
+                    link = apply_meta(link);
+                    out.push(link);
                 }
-                out.push(link);
             }
         }
         Ok(out)
+    }
+
+    async fn load_links_stream(
+        &self,
+        data: &str,
+        sink: LinkSink,
+    ) -> Result<(), RustStreamError> {
+        let links_spec = self.spec.load_links.clone().unwrap_or_default();
+        for link in self.load_links(data).await? {
+            if sink.send(LinkEvent::Link(link)).await.is_err() {
+                return Ok(());
+            }
+        }
+        if let Some(ref sub_sel_str) = links_spec.subtitle_selector {
+            if let Ok(html) = self.http.get_text(data, None).await {
+                if let Ok(sub_sel) = check_selector(sub_sel_str, "subtitleSelector") {
+                    let subs = {
+                        let doc = Html::parse_document(&html);
+                        let attr = links_spec.subtitle_attr.as_deref().unwrap_or("src");
+                        let mut found = Vec::new();
+                        for el in doc.select(&sub_sel) {
+                            if let Some(raw) = el.value().attr(attr) {
+                                if let Ok(fixed) = fix_url(data, raw) {
+                                    let lang = el
+                                        .value()
+                                        .attr("srclang")
+                                        .or_else(|| el.value().attr("label"))
+                                        .unwrap_or("Subtitle")
+                                        .to_string();
+                                    found.push(SubtitleFile {
+                                        lang,
+                                        url: fixed,
+                                        headers: links_spec.headers.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        found
+                    };
+                    for sub in subs {
+                        let _ = sink.send(LinkEvent::Subtitle(sub)).await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn allow_lan(&self) -> bool {
+        self.spec.allow_lan
     }
 }
 
@@ -391,6 +456,9 @@ mod tests {
 
         let nginx = include_str!("../../../extensions/declarative/nginx-autoindex.provider.json");
         DeclarativeSpec::from_json(nginx).unwrap();
+
+        let rendered = render_template("https://ex.test/s?q={query}&p={page}", "https://ex.test", "a & b#1", 2);
+        assert_eq!(rendered, "https://ex.test/s?q=a+%26+b%231&p=2");
     }
 
     #[tokio::test]

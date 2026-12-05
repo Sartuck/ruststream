@@ -38,10 +38,23 @@ impl ApiHolder {
     }
 
     pub async fn find_extractor_for_url(&self, url: &str) -> Option<Arc<dyn ExtractorApi>> {
+        let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let scheme = parsed.scheme();
         let guard = self.extractors.read().await;
         guard
             .iter()
-            .find(|ext| url.starts_with(ext.main_url()))
+            .find(|ext| {
+                let Ok(ext_url) = url::Url::parse(ext.main_url()) else {
+                    return false;
+                };
+                let Some(ext_host) = ext_url.host_str() else {
+                    return false;
+                };
+                let ext_host = ext_host.to_ascii_lowercase();
+                scheme == ext_url.scheme()
+                    && (host == ext_host || host.ends_with(&format!(".{ext_host}")))
+            })
             .cloned()
     }
 }
@@ -118,5 +131,8 @@ mod tests {
         assert_eq!(p2.len(), 1);
         assert!(ext.is_some());
         assert_eq!(ext.unwrap().name(), "DummyExt");
+        assert!(holder.find_extractor_for_url("https://sub.ext.dummy.test/embed/123").await.is_some());
+        assert!(holder.find_extractor_for_url("https://ext.dummy.test.attacker.example/embed/123").await.is_none());
+        assert!(holder.find_extractor_for_url("http://ext.dummy.test/embed/123").await.is_none());
     }
 }

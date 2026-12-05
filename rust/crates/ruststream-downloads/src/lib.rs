@@ -68,6 +68,15 @@ impl DownloadManager {
         url: &str,
         dest: impl AsRef<Path>,
     ) -> Result<u64, RustStreamError> {
+        self.download_with_headers(url, dest, &HashMap::new()).await
+    }
+
+    pub async fn download_with_headers(
+        &self,
+        url: &str,
+        dest: impl AsRef<Path>,
+        headers: &HashMap<String, String>,
+    ) -> Result<u64, RustStreamError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let dest_path = dest.as_ref().to_path_buf();
         if let Some(parent) = dest_path.parent() {
@@ -93,7 +102,9 @@ impl DownloadManager {
             },
         );
 
-        let res = self.run_download(id, url, &dest_path, existing_len).await;
+        let res = self
+            .run_download(id, url, &dest_path, existing_len, headers)
+            .await;
         if let Err(ref e) = res {
             if let Some(job) = self.jobs.write().await.get_mut(&id) {
                 job.state = DownloadState::Failed(e.to_string());
@@ -108,8 +119,12 @@ impl DownloadManager {
         url: &str,
         dest: &Path,
         existing_len: u64,
+        headers: &HashMap<String, String>,
     ) -> Result<(), RustStreamError> {
         let mut req = self.client.get(url);
+        for (k, v) in headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
         if existing_len > 0 {
             req = req.header(RANGE, format!("bytes={existing_len}-"));
         }
@@ -120,7 +135,8 @@ impl DownloadManager {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(RustStreamError::Network(format!("HTTP {status} for {url}")));
+            let safe = url.split(['?', '#']).next().unwrap_or(url);
+            return Err(RustStreamError::Network(format!("HTTP {status} for {safe}")));
         }
 
         let resume = status == StatusCode::PARTIAL_CONTENT && existing_len > 0;

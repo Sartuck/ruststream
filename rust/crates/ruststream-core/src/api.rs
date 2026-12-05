@@ -1,8 +1,17 @@
+use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RustStreamError;
 use crate::models::{ExtractorLink, HomePageResponse, LoadResponse, SearchResponse, SubtitleFile, TvType};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkEvent {
+    Link(ExtractorLink),
+    Subtitle(SubtitleFile),
+}
+
+pub type LinkSink = tokio::sync::mpsc::Sender<LinkEvent>;
 
 /// Static metadata describing a `MainApi` provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +49,27 @@ pub trait MainApi: Send + Sync {
     async fn load(&self, url: &str) -> Result<LoadResponse, RustStreamError>;
 
     async fn load_links(&self, data: &str) -> Result<Vec<ExtractorLink>, RustStreamError>;
+
+    async fn load_links_stream(
+        &self,
+        data: &str,
+        sink: LinkSink,
+    ) -> Result<(), RustStreamError> {
+        for link in self.load_links(data).await? {
+            if sink.send(LinkEvent::Link(link)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_links_timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    fn allow_lan(&self) -> bool {
+        false
+    }
 }
 
 /// Host-specific stream extractor trait (equivalent to CloudStream's `ExtractorApi`).

@@ -79,6 +79,7 @@ impl HttpClient {
             .use_rustls_tls()
             .cookie_store(true)
             .user_agent(&config.user_agent)
+            .connect_timeout(Duration::from_secs(5.min(config.timeout_secs.max(1))))
             .timeout(Duration::from_secs(config.timeout_secs));
 
         if let Some(resolver) = config.doh_provider.into_resolver() {
@@ -119,7 +120,7 @@ impl HttpClient {
             .get(url)
             .send()
             .await
-            .map_err(|e| RustStreamError::Network(format!("request failed for {safe}: {}", e.without_url())))?;
+            .map_err(|e| RustStreamError::Network(format!("request failed for {safe}: {}", format_reqwest_error(e))))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(RustStreamError::Network(format!("HTTP {status} for {safe}")));
@@ -221,7 +222,7 @@ impl HttpClient {
                 Err(e) => {
                     let err = RustStreamError::Network(format!(
                         "request failed for {safe}: {}",
-                        e.without_url()
+                        format_reqwest_error(e)
                     ));
                     if !can_retry || attempt == self.max_retries {
                         return Err(err);
@@ -249,6 +250,21 @@ fn redact_url(url: &str) -> String {
     url.split(['?', '#']).next().unwrap_or(url).to_string()
 }
 
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let err = err.without_url();
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && parts.last() != Some(&msg) {
+            parts.push(msg);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 fn should_retry_status(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
@@ -260,7 +276,7 @@ fn build_header_map(headers: Option<&HashMap<String, String>>) -> Result<HeaderM
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| RustStreamError::Parse(format!("invalid header name `{k}`: {e}")))?;
             let val = HeaderValue::from_str(v)
-                .map_err(|e| RustStreamError::Parse(format!("invalid header value `{v}`: {e}")))?;
+                .map_err(|e| RustStreamError::Parse(format!("invalid header value for `{k}`: {e}")))?;
             map.insert(name, val);
         }
     }
