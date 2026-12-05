@@ -148,6 +148,23 @@ pub struct HomePageResponse {
     pub has_next: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkType {
+    #[default]
+    Video,
+    Hls,
+    Dash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AudioFile {
+    pub url: String,
+    pub lang: Option<String>,
+    pub headers: HashMap<String, String>,
+}
+
 /// Resolved video/audio stream URL produced by a provider or extractor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -159,7 +176,10 @@ pub struct ExtractorLink {
     pub quality: u32,
     pub is_m3u8: bool,
     pub is_dash: bool,
+    pub link_type: Option<LinkType>,
     pub headers: HashMap<String, String>,
+    pub audio_tracks: Vec<AudioFile>,
+    pub extractor_data: Option<String>,
 }
 
 impl ExtractorLink {
@@ -183,7 +203,23 @@ impl ExtractorLink {
             quality,
             is_m3u8,
             is_dash: false,
+            link_type: Some(if is_m3u8 { LinkType::Hls } else { LinkType::Video }),
             headers: HashMap::new(),
+            audio_tracks: Vec::new(),
+            extractor_data: None,
+        }
+    }
+
+    pub fn effective_link_type(&self) -> LinkType {
+        if let Some(lt) = self.link_type {
+            return lt;
+        }
+        if self.is_dash {
+            LinkType::Dash
+        } else if self.is_m3u8 {
+            LinkType::Hls
+        } else {
+            LinkType::Video
         }
     }
 }

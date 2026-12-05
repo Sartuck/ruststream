@@ -1,19 +1,28 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use libloading::Library;
 use ruststream_core::error::RustStreamError;
 use ruststream_core::models::{ExtractorLink, SubtitleFile};
+use tokio::sync::broadcast;
 
-use crate::{PlaybackState, PlayerBackend, PlayerCommand};
+use crate::{validate_header_kv, LoadOptions, PlaybackState, PlayerBackend, PlayerCommand, PlayerEvent};
 
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_START_FILE: c_int = 6;
 const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_END_FILE_REASON_EOF: c_int = 0;
 const MPV_END_FILE_REASON_ERROR: c_int = 4;
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 #[repr(C)]
 struct MpvEventEndFile {
@@ -169,7 +178,8 @@ struct MpvHandle {
     api: Arc<MpvApi>,
     ctx: *mut c_void,
     active_url: Option<String>,
-    last_error: Option<String>,
+    shutdown: Arc<AtomicBool>,
+    event_thread: Option<JoinHandle<()>>,
 }
 
 // Safety: MpvHandle is only accessed under a Mutex and mpv_handle is thread-safe.
@@ -177,6 +187,10 @@ unsafe impl Send for MpvHandle {}
 
 impl Drop for MpvHandle {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(t) = self.event_thread.take() {
+            let _ = t.join();
+        }
         if !self.ctx.is_null() {
             unsafe { (self.api.mpv_terminate_destroy)(self.ctx) };
             self.ctx = std::ptr::null_mut();
@@ -253,28 +267,69 @@ impl MpvHandle {
             None
         }
     }
+}
 
-    fn drain_events(&mut self) {
-        loop {
-            let ev = unsafe { (self.api.mpv_wait_event)(self.ctx, 0.0) };
+struct EventCtx(*mut c_void);
+unsafe impl Send for EventCtx {}
+
+fn spawn_event_thread(
+    api: Arc<MpvApi>,
+    ctx: *mut c_void,
+    shutdown: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    events_tx: broadcast::Sender<PlayerEvent>,
+) -> JoinHandle<()> {
+    let ev_ctx = EventCtx(ctx);
+    std::thread::spawn(move || {
+        let ev_ctx = ev_ctx;
+        let mut in_load = false;
+        while !shutdown.load(Ordering::SeqCst) {
+            let ev = unsafe { (api.mpv_wait_event)(ev_ctx.0, 0.25) };
             if ev.is_null() {
-                break;
+                continue;
             }
             let event_id = unsafe { (*ev).event_id };
-            if event_id == MPV_EVENT_NONE {
-                break;
-            }
-            if event_id == MPV_EVENT_END_FILE {
-                let data = unsafe { (*ev).data } as *const MpvEventEndFile;
-                if !data.is_null() {
-                    let end = unsafe { &*data };
-                    if end.reason == MPV_END_FILE_REASON_ERROR && end.error < 0 {
-                        self.last_error = Some(self.api.err_str(end.error));
+            match event_id {
+                MPV_EVENT_NONE => {}
+                MPV_EVENT_SHUTDOWN => break,
+                MPV_EVENT_START_FILE => {
+                    in_load = true;
+                }
+                MPV_EVENT_FILE_LOADED => {
+                    in_load = false;
+                    let _ = events_tx.send(PlayerEvent::Loaded);
+                }
+                MPV_EVENT_END_FILE => {
+                    let data = unsafe { (*ev).data } as *const MpvEventEndFile;
+                    if !data.is_null() {
+                        let end = unsafe { &*data };
+                        if end.reason == MPV_END_FILE_REASON_ERROR && end.error < 0 {
+                            let err = api.err_str(end.error);
+                            if let Ok(mut guard) = last_error.lock() {
+                                *guard = Some(err.clone());
+                            }
+                            if in_load {
+                                in_load = false;
+                                let _ = events_tx.send(PlayerEvent::Failed(err.clone()));
+                            }
+                            let _ = events_tx.send(PlayerEvent::Ended {
+                                reason_error: Some(err),
+                            });
+                        } else if end.reason == MPV_END_FILE_REASON_EOF {
+                            if in_load {
+                                in_load = false;
+                                let _ = events_tx.send(PlayerEvent::Failed(
+                                    "stream ended before loading".into(),
+                                ));
+                            }
+                            let _ = events_tx.send(PlayerEvent::Ended { reason_error: None });
+                        }
                     }
                 }
+                _ => {}
             }
         }
-    }
+    })
 }
 
 fn cstr(s: &str) -> Result<CString, RustStreamError> {
@@ -297,22 +352,36 @@ fn candidate_library_names() -> Vec<String> {
     names
 }
 
-pub(crate) fn format_header_fields(link: &ExtractorLink) -> Option<String> {
-    if link.headers.is_empty() {
-        return None;
+pub(crate) fn prepare_load_properties(
+    link: &ExtractorLink,
+) -> Result<(String, String, Vec<String>), RustStreamError> {
+    let mut user_agent = DEFAULT_USER_AGENT.to_string();
+    let mut referer = link.referer.clone();
+    let mut header_fields = Vec::new();
+    for (k, v) in &link.headers {
+        validate_header_kv(k, v)?;
+        if k.eq_ignore_ascii_case("user-agent") {
+            user_agent = v.clone();
+        } else if k.eq_ignore_ascii_case("referer") {
+            if referer.is_empty() {
+                referer = v.clone();
+            }
+        } else {
+            header_fields.push(format!("{k}: {v}"));
+        }
     }
-    let fields: Vec<String> = link
-        .headers
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect();
-    Some(fields.join(","))
+    if !referer.is_empty() {
+        validate_header_kv("Referer", &referer)?;
+    }
+    Ok((user_agent, referer, header_fields))
 }
 
 /// In-process `libmpv` player backend loaded dynamically at runtime.
 pub struct LibmpvBackend {
     handle: Arc<Mutex<MpvHandle>>,
     embedded: bool,
+    last_error: Arc<Mutex<Option<String>>>,
+    events_tx: broadcast::Sender<PlayerEvent>,
 }
 
 /// Embedded OpenGL render context bound to the host UI's GL context.
@@ -433,19 +502,30 @@ impl LibmpvBackend {
         if ctx.is_null() {
             return Err(RustStreamError::ErrorLoading("mpv_create returned null".into()));
         }
-        let handle = MpvHandle {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(Mutex::new(None));
+        let (events_tx, _) = broadcast::channel(64);
+        let mut handle = MpvHandle {
             api: Arc::clone(&api),
             ctx,
             active_url: None,
-            last_error: None,
+            shutdown: Arc::clone(&shutdown),
+            event_thread: None,
         };
         handle.set_option("idle", "yes")?;
         if embedded {
             handle.set_option("vo", "libmpv")?;
+            // Use copy-back hwdec for embedded OpenGL (`vo=libmpv`) to avoid broken
+            // zero-copy D3D11/WGL interop (pink/green screen) on Windows GPUs.
+            handle.set_option("hwdec", "auto-copy")?;
+            // Convert >8-bit pixel formats (e.g. yuv420p10/p010) to 8-bit yuv420p
+            // before GL upload; no-op for 8-bit yuv420p, avoids broken 16-bit
+            // texture sampling (magenta/purple screen) on OpenGL ES drivers.
+            let _ = handle.set_option("vf", "format=yuv420p");
         } else {
             handle.set_option("force-window", "no")?;
+            handle.set_option("hwdec", "auto")?;
         }
-        handle.set_option("hwdec", "auto")?;
         handle.set_option("keep-open", "yes")?;
         handle.set_option("volume-max", "150")?;
         // CloudStream default subtitle style (§10)
@@ -454,16 +534,22 @@ impl LibmpvBackend {
         let _ = handle.set_option("sub-border-size", "2.5");
         let _ = handle.set_option("sub-back-color", "#00000000");
         let _ = handle.set_option("sub-margin-y", "20");
-        let _ = handle.set_option(
-            "user-agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        );
-        let _ = handle.set_option("ytdl", "yes");
+        let _ = handle.set_option("user-agent", DEFAULT_USER_AGENT);
+        let _ = handle.set_option("ytdl", "no");
         let rc = unsafe { (api.mpv_initialize)(handle.ctx) };
         handle.check(rc, "mpv_initialize")?;
+        handle.event_thread = Some(spawn_event_thread(
+            Arc::clone(&api),
+            handle.ctx,
+            shutdown,
+            Arc::clone(&last_error),
+            events_tx.clone(),
+        ));
         Ok(Self {
             handle: Arc::new(Mutex::new(handle)),
             embedded,
+            last_error,
+            events_tx,
         })
     }
 
@@ -520,41 +606,98 @@ impl LibmpvBackend {
 
 #[async_trait]
 impl PlayerBackend for LibmpvBackend {
-    async fn load(
+    async fn load_with_options(
         &self,
         link: &ExtractorLink,
         subtitles: &[SubtitleFile],
+        opts: LoadOptions,
     ) -> Result<(), RustStreamError> {
-        let link = link.clone();
-        let subtitles = subtitles.to_vec();
+        let (user_agent, referer, header_fields) = prepare_load_properties(link)?;
+        let mut rx = self.events_tx.subscribe();
+        let url = link.url.clone();
         let handle = Arc::clone(&self.handle);
+        let last_error = Arc::clone(&self.last_error);
         let embedded = self.embedded;
+
         tokio::task::spawn_blocking(move || {
             let mut h = handle
                 .lock()
                 .map_err(|_| RustStreamError::ErrorLoading("libmpv lock poisoned".into()))?;
-            h.drain_events();
+            if let Ok(mut guard) = last_error.lock() {
+                *guard = None;
+            }
             if !embedded {
                 let _ = h.set_property("force-window", "yes");
             }
-            if !link.referer.is_empty() {
-                h.set_property("referrer", &link.referer)?;
-            } else {
-                let _ = h.set_property("referrer", "");
+            let _ = h.set_property("ytdl", "no");
+            h.set_property("user-agent", &user_agent)?;
+            h.set_property("referrer", &referer)?;
+            h.set_property("http-header-fields", "")?;
+            for field in &header_fields {
+                h.command(&["change-list", "http-header-fields", "append", field])?;
             }
-            if let Some(headers) = format_header_fields(&link) {
-                h.set_property("http-header-fields", &headers)?;
-            } else {
-                let _ = h.set_property("http-header-fields", "");
+            h.command(&["loadfile", &url, "replace"])?;
+            h.active_url = Some(url);
+            Ok::<_, RustStreamError>(())
+        })
+        .await
+        .map_err(|e| RustStreamError::ErrorLoading(format!("libmpv task failed: {e}")))??;
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match rx.recv().await {
+                    Ok(PlayerEvent::Loaded) => return Ok(()),
+                    Ok(PlayerEvent::Failed(err)) => {
+                        return Err(RustStreamError::ErrorLoading(format!("libmpv load failed: {err}")));
+                    }
+                    Ok(PlayerEvent::Ended { .. }) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(RustStreamError::ErrorLoading("libmpv event stream closed".into()));
+                    }
+                }
             }
-            h.command(&["loadfile", &link.url, "replace"])?;
+        })
+        .await;
+
+        match wait_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if let Ok(mut h) = self.handle.lock() {
+                    h.active_url = None;
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                let handle = Arc::clone(&self.handle);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut h) = handle.lock() {
+                        let _ = h.command(&["stop"]);
+                        h.active_url = None;
+                    }
+                })
+                .await;
+                return Err(RustStreamError::ErrorLoading("libmpv load timed out".into()));
+            }
+        }
+
+        let subtitles = subtitles.to_vec();
+        let handle = Arc::clone(&self.handle);
+        let start_ms = opts.start_ms;
+        tokio::task::spawn_blocking(move || {
+            let h = handle
+                .lock()
+                .map_err(|_| RustStreamError::ErrorLoading("libmpv lock poisoned".into()))?;
             for sub in &subtitles {
-                h.command(&["sub-add", &sub.url])?;
+                if let Err(e) = h.command(&["sub-add", &sub.url]) {
+                    eprintln!("subtitle load warning: {e}");
+                }
+            }
+            if start_ms > 0 {
+                let secs = format!("{:.3}", start_ms as f64 / 1000.0);
+                let _ = h.command(&["seek", &secs, "absolute"]);
             }
             h.set_property("pause", "no")?;
-            h.last_error = None;
-            h.active_url = Some(link.url);
-            h.drain_events();
             Ok(())
         })
         .await
@@ -563,6 +706,7 @@ impl PlayerBackend for LibmpvBackend {
 
     async fn send(&self, cmd: PlayerCommand) -> Result<(), RustStreamError> {
         let handle = Arc::clone(&self.handle);
+        let embedded = self.embedded;
         tokio::task::spawn_blocking(move || {
             let mut h = handle
                 .lock()
@@ -612,6 +756,16 @@ impl PlayerBackend for LibmpvBackend {
                     let val = if enabled { "lavfi=[acompressor]" } else { "" };
                     let _ = h.set_property("af", val);
                 }
+                PlayerCommand::SetHwdec(enabled) => {
+                    let val = if !enabled {
+                        "no"
+                    } else if embedded {
+                        "auto-copy"
+                    } else {
+                        "auto"
+                    };
+                    let _ = h.set_property("hwdec", val);
+                }
                 PlayerCommand::CycleAudio => h.command(&["cycle", "aid"])?,
                 PlayerCommand::CycleSubtitle => h.command(&["cycle", "sid"])?,
                 PlayerCommand::Stop => {
@@ -620,7 +774,6 @@ impl PlayerBackend for LibmpvBackend {
                     h.active_url = None;
                 }
             }
-            h.drain_events();
             Ok(())
         })
         .await
@@ -629,11 +782,11 @@ impl PlayerBackend for LibmpvBackend {
 
     async fn state(&self) -> PlaybackState {
         let handle = Arc::clone(&self.handle);
+        let last_err = Arc::clone(&self.last_error);
         tokio::task::spawn_blocking(move || {
-            let Ok(mut h) = handle.lock() else {
+            let Ok(h) = handle.lock() else {
                 return PlaybackState::default();
             };
-            h.drain_events();
             let paused = h.get_flag("pause").unwrap_or(true);
             let pos_s = h.get_double("time-pos").unwrap_or(0.0).max(0.0);
             let dur_s = h.get_double("duration").unwrap_or(0.0).max(0.0);
@@ -645,7 +798,7 @@ impl PlayerBackend for LibmpvBackend {
             let buffered_ms = ((pos_s + cache_dur_s) * 1000.0) as u64;
             let video_width = h.get_double("width").unwrap_or(0.0).max(0.0) as u32;
             let video_height = h.get_double("height").unwrap_or(0.0).max(0.0) as u32;
-            let last_error = h.last_error.clone();
+            let last_error = last_err.lock().ok().and_then(|g| g.clone());
             PlaybackState {
                 is_playing: h.active_url.is_some() && !paused,
                 position_ms: (pos_s * 1000.0) as u64,
@@ -664,6 +817,10 @@ impl PlayerBackend for LibmpvBackend {
         .await
         .unwrap_or_default()
     }
+
+    fn events(&self) -> broadcast::Receiver<PlayerEvent> {
+        self.events_tx.subscribe()
+    }
 }
 
 #[cfg(test)]
@@ -679,13 +836,19 @@ mod tests {
     }
 
     #[test]
-    fn header_fields_format_matches_mpv() {
+    fn prepare_load_properties_handles_ua_referer_commas_and_rejects_crlf() {
         let mut link = ExtractorLink::new("Src", "1080p", "https://cdn.test/a.mp4", false);
-        assert_eq!(format_header_fields(&link), None);
-        link.headers.insert("User-Agent".into(), "RS/1.0".into());
-        assert_eq!(
-            format_header_fields(&link).as_deref(),
-            Some("User-Agent: RS/1.0")
+        link.headers.insert(
+            "user-agent".into(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) (KHTML, like Gecko)".into(),
         );
+        link.headers.insert("Accept".into(), "a, b".into());
+        let (ua, referer, fields) = prepare_load_properties(&link).unwrap();
+        assert!(ua.contains("(KHTML, like Gecko)"));
+        assert_eq!(referer, "");
+        assert_eq!(fields, vec!["Accept: a, b"]);
+
+        link.headers.insert("X-Bad".into(), "foo\r\nbar".into());
+        assert!(prepare_load_properties(&link).is_err());
     }
 }

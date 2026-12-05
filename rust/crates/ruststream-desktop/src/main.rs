@@ -14,7 +14,7 @@ use ruststream_app::{AppController, AppEvent, AppState, InstallConfirmer};
 use ruststream_core::error::RustStreamError;
 use ruststream_http::client::{HttpClient, HttpConfig};
 use ruststream_player::libmpv::MpvRenderContext;
-use ruststream_player::{InMemoryPlayer, LibmpvBackend, PlayerBackend, PlayerCommand};
+use ruststream_player::{LibmpvBackend, PlayerBackend, PlayerCommand, UnavailablePlayer};
 use ruststream_plugins::PluginEntry;
 use ruststream_storage::{AccentColor, AppLayout, BaseTheme, PlayerResize, Settings, Storage, WatchStatus};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
@@ -263,6 +263,18 @@ fn spawn_missing_posters(
     }
 }
 
+fn set_timed_toast(ui: &AppWindow, msg: SharedString) {
+    ui.set_toast_message(msg);
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(4), move || {
+        if let Some(ui) = weak.upgrade() {
+            if !ui.get_repo_loading() {
+                ui.set_toast_message("".into());
+            }
+        }
+    });
+}
+
 fn sync_state_to_ui(
     ui: &AppWindow,
     state: &AppState,
@@ -397,6 +409,14 @@ fn sync_state_to_ui(
             installed: state.installed_plugins.contains(&p.internal_name),
         })
         .collect();
+    ui.set_added_repos(model_rc(
+        state
+            .repos
+            .iter()
+            .cloned()
+            .map(SharedString::from)
+            .collect(),
+    ));
     ui.set_available_plugins(model_rc(avail_plugins));
     ui.set_installed_plugins(model_rc(
         state
@@ -565,7 +585,7 @@ fn dispatch_async(
                     if let Some(ui) = ui_weak.upgrade() {
                         sync_state_to_ui(&ui, &state, &cache_ui, open_detail, link_idx);
                         if let Some(msg) = toast {
-                            ui.set_toast_message(msg.into());
+                            set_timed_toast(&ui, msg.into());
                         }
                     }
                 });
@@ -574,7 +594,7 @@ fn dispatch_async(
                 let msg = err.to_string();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_toast_message(msg.into());
+                        set_timed_toast(&ui, msg.into());
                     }
                 });
             }
@@ -596,7 +616,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mpv_backend = LibmpvBackend::new_embedded().ok().map(Arc::new);
     let (player, engine_label): (Arc<dyn PlayerBackend>, &'static str) = match &mpv_backend {
         Some(mpv) => (Arc::clone(mpv) as Arc<dyn PlayerBackend>, "libmpv (embedded GL)"),
-        None => (Arc::new(InMemoryPlayer::default()), "InMemory (libmpv not found)"),
+        None => (Arc::new(UnavailablePlayer::default()), "Unavailable (libmpv not found)"),
     };
     let player_ref = Arc::clone(&player);
 
@@ -689,6 +709,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let rt_handle = rt.handle().clone();
+
+    if !initial_state.repos.is_empty() {
+        let h_bg = rt_handle.clone();
+        let ctrl_bg = Arc::clone(&ctrl);
+        let http_bg = image_http.clone();
+        let cache_bg = Arc::clone(&image_cache);
+        let sess_bg = Arc::clone(&session);
+        let weak_bg = ui.as_weak();
+        let saved_repos = initial_state.repos.clone();
+        rt_handle.spawn(async move {
+            let mut latest = None;
+            for repo_url in saved_repos {
+                if let Ok(Ok(state)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    ctrl_bg.dispatch(AppEvent::AddRepo { url: repo_url }),
+                )
+                .await
+                {
+                    latest = Some(state);
+                }
+            }
+            if let Some(state) = latest {
+                let link_idx = {
+                    let mut s = sess_bg.lock().unwrap();
+                    s.last_state = state.clone();
+                    s.active_link_index
+                };
+                spawn_missing_posters(&h_bg, &http_bg, &cache_bg, &sess_bg, &weak_bg, &state);
+                let cache_ui = Arc::clone(&cache_bg);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_bg.upgrade() {
+                        sync_state_to_ui(&ui, &state, &cache_ui, false, link_idx);
+                    }
+                });
+            }
+        });
+    }
+
     spawn_missing_posters(
         &rt_handle,
         &image_http,
@@ -867,11 +925,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let trimmed = raw.trim().to_string();
             if trimmed.is_empty() {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_toast_message("Please enter a repository URL".into());
+                    set_timed_toast(&ui, "Please enter a repository URL".into());
                 }
                 return;
             }
             if let Some(ui) = weak.upgrade() {
+                if ui.get_repo_loading() {
+                    return;
+                }
+                ui.set_repo_loading(true);
                 ui.set_toast_message("Loading repository...".into());
             }
             let h_c = h.clone();
@@ -881,9 +943,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sess_cc = Arc::clone(&sess_c);
             let weak_c = weak.clone();
             h.spawn(async move {
-                match ctrl_cc.dispatch(AppEvent::AddRepo { url: trimmed }).await {
-                    Ok(state) => {
-                        let count = state.available_plugins.len();
+                let res = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    ctrl_cc.dispatch(AppEvent::AddRepo { url: trimmed }),
+                )
+                .await;
+                match res {
+                    Ok(Ok(state)) => {
                         let link_idx = {
                             let mut s = sess_cc.lock().unwrap();
                             s.last_state = state.clone();
@@ -894,23 +960,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak_c.upgrade() {
                                 sync_state_to_ui(&ui, &state, &cache_ui, false, link_idx);
+                                ui.set_repo_loading(false);
                                 ui.set_repo_url_input("".into());
-                                ui.set_toast_message(
-                                    format!("Repository loaded ({count} plugin(s))").into(),
-                                );
+                                set_timed_toast(&ui, "Repository added".into());
                             }
                         });
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         let msg = format!("Add repo failed: {err}");
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak_c.upgrade() {
-                                ui.set_toast_message(msg.into());
+                                ui.set_repo_loading(false);
+                                set_timed_toast(&ui, msg.into());
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_c.upgrade() {
+                                ui.set_repo_loading(false);
+                                set_timed_toast(&ui, "Add repo timed out".into());
                             }
                         });
                     }
                 }
             });
+        });
+    }
+
+    {
+        let h = rt_handle.clone();
+        let ctrl_c = Arc::clone(&ctrl);
+        let http_c = image_http.clone();
+        let cache_c = Arc::clone(&image_cache);
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        ui.on_remove_repo(move |url| {
+            dispatch_async(
+                &h,
+                &ctrl_c,
+                &http_c,
+                &cache_c,
+                weak.clone(),
+                &sess_c,
+                AppEvent::RemoveRepo { url: url.into() },
+                false,
+                Some("Repository removed".into()),
+            );
         });
     }
 

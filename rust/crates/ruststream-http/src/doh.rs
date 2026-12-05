@@ -1,7 +1,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use hickory_resolver::config::{
-    NameServerConfig, NameServerConfigGroup, Protocol, ResolverConfig, ResolverOpts,
+    LookupIpStrategy, NameServerConfig, NameServerConfigGroup, Protocol, ResolverConfig,
+    ResolverOpts,
 };
 use hickory_resolver::TokioAsyncResolver;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -31,7 +32,7 @@ impl DohProvider {
     }
 
     pub(crate) fn into_resolver(self) -> Option<Arc<DohDnsResolver>> {
-        let config = match self {
+        let base_config = match self {
             Self::None => return None,
             Self::Cloudflare => ResolverConfig::cloudflare_https(),
             Self::Google => ResolverConfig::google_https(),
@@ -48,7 +49,26 @@ impl DohProvider {
                 ResolverConfig::from_parts(None, vec![], group)
             }
         };
-        let resolver = TokioAsyncResolver::tokio(config, ResolverOpts::default());
+        // Prefer IPv4 DoH nameservers when present so IPv4-only networks don't fail with
+        // ENETUNREACH/WSAENETUNREACH (os error 10051) trying IPv6 DoH endpoints first.
+        let ipv4_servers: Vec<NameServerConfig> = base_config
+            .name_servers()
+            .iter()
+            .filter(|ns| ns.socket_addr.is_ipv4())
+            .cloned()
+            .collect();
+        let config = if ipv4_servers.is_empty() {
+            base_config
+        } else {
+            let mut group = NameServerConfigGroup::new();
+            for ns in ipv4_servers {
+                group.push(ns);
+            }
+            ResolverConfig::from_parts(None, vec![], group)
+        };
+        let mut opts = ResolverOpts::default();
+        opts.ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+        let resolver = TokioAsyncResolver::tokio(config, opts);
         Some(Arc::new(DohDnsResolver { resolver }))
     }
 }
@@ -61,11 +81,21 @@ impl Resolve for DohDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let lookup = resolver
-                .lookup_ip(name.as_str())
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            let addrs: Addrs = Box::new(lookup.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            let mut ips: Vec<SocketAddr> = match resolver.lookup_ip(name.as_str()).await {
+                Ok(lookup) => lookup.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect(),
+                Err(doh_err) => {
+                    // Fall back to system DNS if DoH is unreachable or blocked on this network.
+                    match tokio::net::lookup_host((name.as_str(), 0)).await {
+                        Ok(addrs) => addrs.collect(),
+                        Err(_) => {
+                            return Err(Box::new(doh_err) as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                    }
+                }
+            };
+            // Put IPv4 addresses first so connect() succeeds immediately on IPv4-only networks.
+            ips.sort_by_key(|addr| !addr.is_ipv4());
+            let addrs: Addrs = Box::new(ips.into_iter());
             Ok(addrs)
         })
     }

@@ -10,11 +10,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use ruststream_core::api::{MainApi, MainPageRequest, ProviderInfo};
+use ruststream_core::api::{LinkEvent, LinkSink, MainApi, MainPageRequest, ProviderInfo};
 use ruststream_core::error::RustStreamError;
 use ruststream_core::models::{
-    ExtractorLink, HomePageResponse, LoadResponse, SearchResponse, TvType,
+    ExtractorLink, HomePageResponse, LoadResponse, SearchResponse, SubtitleFile, TvType,
 };
+use ruststream_core::registry::ApiHolder;
 use ruststream_http::client::{HttpClient, HttpConfig, ProviderSession};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,11 @@ use wasmtime::{
     StoreLimitsBuilder, TypedFunc,
 };
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const MAX_GUEST_IO_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_FUEL_YIELD_INTERVAL: u64 = 50_000;
 pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(15);
+pub const DEFAULT_LOAD_LINKS_DEADLINE: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -45,9 +47,11 @@ pub struct RepoManifest {
 #[serde(rename_all = "camelCase", default)]
 pub struct PluginPermissions {
     pub allowed_domains: Vec<String>,
+    pub media_domains: Vec<String>,
     pub allow_cookies: bool,
     pub allow_storage: bool,
     pub allow_challenge_solver: bool,
+    pub allow_lan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -80,19 +84,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Normalize a GitHub repo URL (e.g. `https://github.com/owner/repo`) into raw `repo.json` candidate URLs.
 pub fn resolve_repo_url_candidates(url: &str) -> Vec<String> {
     let trimmed = url.trim().trim_end_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+    let normalized = if trimmed.starts_with("github.com/") || trimmed.starts_with("raw.githubusercontent.com/") {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(rest) = normalized.strip_prefix("https://github.com/") {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
             let owner = parts[0];
             let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
-            return vec![
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/builds/repo.json"),
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/master/repo.json"),
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/main/repo.json"),
-            ];
+            if parts.len() >= 4 && (parts[2] == "blob" || parts[2] == "raw") {
+                let branch = parts[3];
+                let sub = parts[4..].join("/");
+                if !sub.is_empty() {
+                    let raw = format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{sub}");
+                    return vec![raw];
+                }
+            }
+            let mut candidates = Vec::new();
+            if parts.len() >= 4 && parts[2] == "tree" && !parts[3].is_empty() {
+                candidates.push(format!(
+                    "https://raw.githubusercontent.com/{owner}/{repo}/{}/repo.json",
+                    parts[3]
+                ));
+            }
+            for branch in ["builds", "master", "main"] {
+                let c = format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/repo.json");
+                if !candidates.contains(&c) {
+                    candidates.push(c);
+                }
+            }
+            return candidates;
         }
     }
-    vec![trimmed.to_string()]
+    vec![normalized]
 }
 
 /// Manages extension repositories and installed `.wasm` plugins on disk.
@@ -122,9 +148,31 @@ impl PluginManager {
         http: &HttpClient,
         url: &str,
     ) -> Result<RepoManifest, RustStreamError> {
+        let candidates = resolve_repo_url_candidates(url);
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, candidate) in candidates.iter().cloned().enumerate() {
+            let http = http.clone();
+            set.spawn(async move {
+                let res = tokio::time::timeout(Duration::from_secs(15), async {
+                    let body = http.get_text(&candidate, None).await?;
+                    serde_json::from_str::<RepoManifest>(&body)
+                        .map_err(|e| RustStreamError::Parse(e.to_string()))
+                })
+                .await
+                .unwrap_or_else(|_| Err(RustStreamError::Network("repo request timed out".into())));
+                (idx, candidate, res)
+            });
+        }
+        let mut results: Vec<(usize, String, Result<RepoManifest, RustStreamError>)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        results.sort_by_key(|(idx, _, _)| *idx);
         let mut last_err = RustStreamError::Parse("no repo URL candidates".into());
-        for candidate in resolve_repo_url_candidates(url) {
-            match self.fetch_repo(http, &candidate).await {
+        for (_, candidate, res) in results {
+            match res {
                 Ok(mut repo) => {
                     if let Ok(base) = Url::parse(&candidate) {
                         for list_url in &mut repo.plugin_lists {
@@ -149,7 +197,18 @@ impl PluginManager {
         url: &str,
     ) -> Result<Vec<PluginEntry>, RustStreamError> {
         let body = http.get_text(url, None).await?;
-        serde_json::from_str(&body).map_err(|e| RustStreamError::Parse(e.to_string()))
+        let mut entries: Vec<PluginEntry> =
+            serde_json::from_str(&body).map_err(|e| RustStreamError::Parse(e.to_string()))?;
+        if let Ok(base) = Url::parse(url) {
+            for entry in &mut entries {
+                if !entry.url.is_empty() && Url::parse(&entry.url).is_err() {
+                    if let Ok(joined) = base.join(&entry.url) {
+                        entry.url = joined.to_string();
+                    }
+                }
+            }
+        }
+        Ok(entries)
     }
 
     /// Install raw plugin bytes without hash verification (for local dev/testing only).
@@ -212,8 +271,28 @@ impl PluginManager {
         Ok(path)
     }
 
+    /// Persist plugin permissions beside the plugin binary so `load_all` enforces them on restart.
+    pub fn save_permissions(
+        &self,
+        internal_name: &str,
+        perms: &PluginPermissions,
+    ) -> Result<PathBuf, RustStreamError> {
+        let path = self.plugin_path_ext(internal_name, "permissions.json");
+        let json = serde_json::to_string_pretty(perms)
+            .map_err(|e| RustStreamError::ErrorLoading(format!("serialize permissions: {e}")))?;
+        std::fs::write(&path, json)
+            .map_err(|e| RustStreamError::ErrorLoading(format!("write permissions: {e}")))?;
+        Ok(path)
+    }
+
+    pub fn load_permissions(&self, internal_name: &str) -> Option<PluginPermissions> {
+        let path = self.plugin_path_ext(internal_name, "permissions.json");
+        let json = std::fs::read_to_string(&path).ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
     pub fn uninstall(&self, internal_name: &str) -> Result<(), RustStreamError> {
-        for ext in ["wasm", "provider.json"] {
+        for ext in ["wasm", "cs3", "permissions.json", "provider.json"] {
             let path = self.plugin_path_ext(internal_name, ext);
             if path.exists() {
                 std::fs::remove_file(&path)
@@ -245,10 +324,16 @@ impl PluginManager {
         let mut out: Vec<Arc<dyn MainApi>> = Vec::new();
         for name in self.list_installed()? {
             let wasm_path = self.plugin_path_ext(&name, "wasm");
+            let policy = match self.load_permissions(&name) {
+                Some(perms) => HostHttpPolicy::from_permissions(&perms),
+                None => HostHttpPolicy::default(),
+            };
             match std::fs::read(&wasm_path)
                 .map_err(|e| RustStreamError::ErrorLoading(format!("read plugin `{name}`: {e}")))
-                .and_then(|bytes| WasmPlugin::from_bytes(&bytes))
-            {
+                .and_then(|bytes| {
+                    let http = HttpClient::new(HttpConfig::default())?;
+                    WasmPlugin::from_bytes_with_policy(&bytes, http, policy)
+                }) {
                 Ok(plugin) => out.push(Arc::new(plugin)),
                 Err(e) => eprintln!("skipping plugin `{name}`: {e}"),
             }
@@ -329,13 +414,9 @@ impl Default for HostHttpPolicy {
 
 impl HostHttpPolicy {
     pub fn from_permissions(perms: &PluginPermissions) -> Self {
-        let allowed_domains = if perms.allowed_domains.is_empty() {
-            None
-        } else {
-            Some(perms.allowed_domains.clone())
-        };
         Self {
-            allowed_domains,
+            block_private_ips: !perms.allow_lan,
+            allowed_domains: None,
             allow_challenge_solver: perms.allow_challenge_solver,
             ..Self::default()
         }
@@ -445,6 +526,28 @@ async fn validate_and_resolve_url(
     Ok((url, host, addrs))
 }
 
+/// Validate a media/download URL against scheme (`http`/`https`) and private/loopback IP rules.
+pub async fn validate_media_url(raw_url: &str, allow_lan: bool) -> Result<Url, RustStreamError> {
+    let policy = HostHttpPolicy {
+        https_only: false,
+        block_private_ips: !allow_lan,
+        allowed_domains: None,
+        allow_challenge_solver: false,
+        max_response_bytes: MAX_GUEST_IO_BYTES,
+        max_redirects: 5,
+    };
+    let (url, _, _) = validate_and_resolve_url(raw_url, &policy).await?;
+    Ok(url)
+}
+
+fn url_origin(url: &Url) -> (String, String, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or("").to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
 async fn execute_host_http(
     policy: &HostHttpPolicy,
     method: &str,
@@ -457,12 +560,15 @@ async fn execute_host_http(
     let mut current_method = method.to_ascii_uppercase();
     let mut current_body = body.map(str::to_string);
     let mut current_form = form.cloned();
+    let mut current_headers = headers.cloned().unwrap_or_default();
 
     for _hop in 0..=policy.max_redirects {
         let (parsed_url, host, addrs) = validate_and_resolve_url(&current_url, policy).await?;
+        let origin = url_origin(&parsed_url);
 
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .user_agent(ruststream_http::client::DEFAULT_USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20));
         if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
@@ -476,9 +582,9 @@ async fn execute_host_http(
             .map_err(|e| RustStreamError::Network(e.to_string()))?;
 
         let mut builder = client.request(req_method, parsed_url.clone());
-        if let Some(hdrs) = headers {
+        if !current_headers.is_empty() {
             let mut map = HeaderMap::new();
-            for (k, v) in hdrs {
+            for (k, v) in &current_headers {
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -509,6 +615,14 @@ async fn execute_host_http(
             let next_url = parsed_url
                 .join(loc_str)
                 .map_err(|e| RustStreamError::Network(e.to_string()))?;
+            if url_origin(&next_url) != origin {
+                current_headers.retain(|k, _| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "cookie" | "authorization" | "proxy-authorization"
+                    )
+                });
+            }
             if matches!(resp.status().as_u16(), 301 | 302 | 303) {
                 current_method = "GET".to_string();
                 current_body = None;
@@ -516,6 +630,14 @@ async fn execute_host_http(
             }
             current_url = next_url.to_string();
             continue;
+        }
+
+        if !resp.status().is_success() {
+            let safe = parsed_url.as_str().split(['?', '#']).next().unwrap_or("");
+            return Err(RustStreamError::Network(format!(
+                "HTTP {} for {safe}",
+                resp.status()
+            )));
         }
 
         if let Some(len) = resp.content_length() {
@@ -552,6 +674,9 @@ struct HostData {
     policy: HostHttpPolicy,
     limits: StoreLimits,
     challenge_solver: Arc<dyn ChallengeSolver>,
+    link_sink: Option<LinkSink>,
+    holder: Option<Arc<ApiHolder>>,
+    extractor_depth: u8,
 }
 
 struct WasmState {
@@ -697,11 +822,16 @@ async fn write_guest_str(caller: &mut Caller<'_, HostData>, text: &str) -> i64 {
     (((out_ptr as u64) << 32) | (out_bytes.len() as u64)) as i64
 }
 
-/// Sandboxed WebAssembly plugin implementing `MainApi` with `env.host_http_get` and `env.host_http_request`.
+/// Sandboxed WebAssembly plugin implementing `MainApi` with ABI v1 and v2 streaming support.
 pub struct WasmPlugin {
     info: ProviderInfo,
     engine: Engine,
+    module: Module,
+    policy: HostHttpPolicy,
+    challenge_solver: Arc<dyn ChallengeSolver>,
+    holder: Option<Arc<ApiHolder>>,
     deadline: Duration,
+    load_links_deadline: Duration,
     inner: Arc<Mutex<WasmState>>,
 }
 
@@ -770,26 +900,28 @@ impl WasmPlugin {
             .map_err(|e| RustStreamError::ErrorLoading(format!("wasm engine: {e}")))?;
         let module = Module::new(&engine, bytes)
             .map_err(|e| RustStreamError::ErrorLoading(format!("compile wasm: {e}")))?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(DEFAULT_MAX_MEMORY_BYTES)
-            .table_elements(10_000)
-            .instances(10)
-            .tables(10)
-            .memories(1)
-            .build();
-        let mut store = Store::new(
+        let (info, state) = Self::build_initial_state(
             &engine,
-            HostData {
-                policy,
-                limits,
-                challenge_solver,
-            },
-        );
-        store.limiter(|data| &mut data.limits);
-        store.set_epoch_deadline(1);
-        store.epoch_deadline_async_yield_and_update(1);
+            &module,
+            policy.clone(),
+            Arc::clone(&challenge_solver),
+        )
+        .await?;
+        Ok(Self {
+            info,
+            engine,
+            module,
+            policy,
+            challenge_solver,
+            holder: None,
+            deadline: DEFAULT_CALL_DEADLINE,
+            load_links_deadline: DEFAULT_LOAD_LINKS_DEADLINE,
+            inner: Arc::new(Mutex::new(state)),
+        })
+    }
 
-        let mut linker = Linker::new(&engine);
+    fn build_linker(engine: &Engine) -> Result<Linker<HostData>, RustStreamError> {
+        let mut linker = Linker::new(engine);
         linker
             .func_wrap_async(
                 "env",
@@ -1001,8 +1133,144 @@ impl WasmPlugin {
             )
             .map_err(|e| RustStreamError::ErrorLoading(format!("linker wrap: {e}")))?;
 
+        linker
+            .func_wrap_async(
+                "env",
+                "host_emit_link",
+                |mut caller: Caller<'_, HostData>, (ptr, len): (i32, i32)| {
+                    Box::new(async move {
+                        let Some(json) = read_guest_str(&mut caller, ptr, len) else {
+                            return 0i32;
+                        };
+                        let Ok(link) = serde_json::from_str::<ExtractorLink>(&json) else {
+                            return 0i32;
+                        };
+                        if link.url.trim().is_empty() {
+                            return 0i32;
+                        }
+                        if let Some(sink) = caller.data().link_sink.clone() {
+                            if sink.send(LinkEvent::Link(link)).await.is_ok() {
+                                return 1i32;
+                            }
+                        }
+                        0i32
+                    })
+                },
+            )
+            .map_err(|e| RustStreamError::ErrorLoading(format!("linker wrap: {e}")))?;
+        linker
+            .func_wrap_async(
+                "env",
+                "host_emit_subtitle",
+                |mut caller: Caller<'_, HostData>, (ptr, len): (i32, i32)| {
+                    Box::new(async move {
+                        let Some(json) = read_guest_str(&mut caller, ptr, len) else {
+                            return 0i32;
+                        };
+                        let Ok(sub) = serde_json::from_str::<SubtitleFile>(&json) else {
+                            return 0i32;
+                        };
+                        if sub.url.trim().is_empty() {
+                            return 0i32;
+                        }
+                        if let Some(sink) = caller.data().link_sink.clone() {
+                            if sink.send(LinkEvent::Subtitle(sub)).await.is_ok() {
+                                return 1i32;
+                            }
+                        }
+                        0i32
+                    })
+                },
+            )
+            .map_err(|e| RustStreamError::ErrorLoading(format!("linker wrap: {e}")))?;
+        linker
+            .func_wrap_async(
+                "env",
+                "host_load_extractor",
+                |mut caller: Caller<'_, HostData>,
+                 (url_ptr, url_len, ref_ptr, ref_len): (i32, i32, i32, i32)| {
+                    Box::new(async move {
+                        if caller.data().extractor_depth >= 3 {
+                            return 0i64;
+                        }
+                        let Some(url) = read_guest_str(&mut caller, url_ptr, url_len) else {
+                            return 0i64;
+                        };
+                        let referer = if ref_len > 0 {
+                            read_guest_str(&mut caller, ref_ptr, ref_len)
+                        } else {
+                            None
+                        };
+                        let Some(holder) = caller.data().holder.clone() else {
+                            return 0i64;
+                        };
+                        let Some(ext) = holder.find_extractor_for_url(&url).await else {
+                            return 0i64;
+                        };
+                        caller.data_mut().extractor_depth += 1;
+                        let res = ext.get_url(&url, referer.as_deref()).await;
+                        caller.data_mut().extractor_depth -= 1;
+                        let Ok((links, subs)) = res else {
+                            return 0i64;
+                        };
+                        if let Some(sink) = caller.data().link_sink.clone() {
+                            for sub in &subs {
+                                let _ = sink.send(LinkEvent::Subtitle(sub.clone())).await;
+                            }
+                        }
+                        let Ok(json) = serde_json::to_string(&(links, subs)) else {
+                            return 0i64;
+                        };
+                        write_guest_str(&mut caller, &json).await
+                    })
+                },
+            )
+            .map_err(|e| RustStreamError::ErrorLoading(format!("linker wrap: {e}")))?;
+
+        Ok(linker)
+    }
+
+    fn new_store(
+        engine: &Engine,
+        policy: HostHttpPolicy,
+        challenge_solver: Arc<dyn ChallengeSolver>,
+        link_sink: Option<LinkSink>,
+        holder: Option<Arc<ApiHolder>>,
+    ) -> Store<HostData> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(DEFAULT_MAX_MEMORY_BYTES)
+            .table_elements(10_000)
+            .instances(10)
+            .tables(10)
+            .memories(1)
+            .build();
+        let mut store = Store::new(
+            engine,
+            HostData {
+                policy,
+                limits,
+                challenge_solver,
+                link_sink,
+                holder,
+                extractor_depth: 0,
+            },
+        );
+        store.limiter(|data| &mut data.limits);
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_async_yield_and_update(1);
+        store
+    }
+
+    async fn build_initial_state(
+        engine: &Engine,
+        module: &Module,
+        policy: HostHttpPolicy,
+        challenge_solver: Arc<dyn ChallengeSolver>,
+    ) -> Result<(ProviderInfo, WasmState), RustStreamError> {
+        let mut store = Self::new_store(engine, policy, challenge_solver, None, None);
+        let linker = Self::build_linker(engine)?;
         let instance = linker
-            .instantiate_async(&mut store, &module)
+            .instantiate_async(&mut store, module)
             .await
             .map_err(|e| RustStreamError::ErrorLoading(format!("instantiate wasm: {e}")))?;
         let memory = instance
@@ -1020,9 +1288,9 @@ impl WasmPlugin {
                 .call_async(&mut store, ())
                 .await
                 .map_err(|e| RustStreamError::ErrorLoading(format!("rs_abi_version trap: {e}")))?;
-            if ver != ABI_VERSION as i32 {
+            if ver != 1 && ver != 2 {
                 return Err(RustStreamError::ErrorLoading(format!(
-                    "unsupported plugin ABI version {ver}, expected {ABI_VERSION}"
+                    "unsupported plugin ABI version {ver}, expected 1 or 2"
                 )));
             }
         }
@@ -1046,18 +1314,129 @@ impl WasmPlugin {
         maybe_dealloc(&mut state, packed).await;
         let info: ProviderInfo =
             serde_json::from_str(&info_json).map_err(|e| RustStreamError::Parse(e.to_string()))?;
-
-        Ok(Self {
-            info,
-            engine,
-            deadline: DEFAULT_CALL_DEADLINE,
-            inner: Arc::new(Mutex::new(state)),
-        })
+        Ok((info, state))
     }
 
     pub fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
         self
+    }
+
+    pub fn with_holder(mut self, holder: Arc<ApiHolder>) -> Self {
+        self.holder = Some(holder);
+        self
+    }
+
+    pub fn with_load_links_deadline(mut self, deadline: Duration) -> Self {
+        self.load_links_deadline = deadline.clamp(Duration::from_secs(5), Duration::from_secs(480));
+        self
+    }
+
+    async fn run_load_links_stream(
+        &self,
+        data: &str,
+        sink: LinkSink,
+    ) -> Result<(), RustStreamError> {
+        let payload = serde_json::to_vec(&data).map_err(|e| RustStreamError::Parse(e.to_string()))?;
+        let mut store = Self::new_store(
+            &self.engine,
+            self.policy.clone(),
+            Arc::clone(&self.challenge_solver),
+            Some(sink.clone()),
+            self.holder.clone(),
+        );
+        let linker = Self::build_linker(&self.engine)?;
+        let instance = linker
+            .instantiate_async(&mut store, &self.module)
+            .await
+            .map_err(|e| RustStreamError::ErrorLoading(format!("instantiate wasm: {e}")))?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| RustStreamError::ErrorLoading("wasm missing `memory` export".into()))?;
+        let alloc = instance
+            .get_typed_func::<i32, i32>(&mut store, "alloc")
+            .map_err(|e| RustStreamError::ErrorLoading(format!("wasm missing `alloc`: {e}")))?;
+        let dealloc = instance
+            .get_typed_func::<(i32, i32), ()>(&mut store, "dealloc")
+            .ok();
+
+        let len = i32::try_from(payload.len())
+            .map_err(|_| RustStreamError::ErrorLoading("request payload exceeds i32::MAX".into()))?;
+        let ptr = alloc
+            .call_async(&mut store, len)
+            .await
+            .map_err(|e| RustStreamError::ErrorLoading(format!("alloc trap: {e}")))?;
+        let ptr_usize = usize::try_from(ptr)
+            .map_err(|_| RustStreamError::ErrorLoading(format!("negative alloc ptr {ptr}")))?;
+        memory
+            .write(&mut store, ptr_usize, &payload)
+            .map_err(|e| RustStreamError::ErrorLoading(format!("wasm write: {e}")))?;
+
+        store.set_epoch_deadline(1);
+        let ticker_engine = self.engine.clone();
+        let ticker_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticker_stop_bg = ticker_stop.clone();
+        let ticker = std::thread::spawn(move || {
+            while !ticker_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                ticker_engine.increment_epoch();
+            }
+        });
+
+        let deadline = self
+            .load_links_deadline
+            .clamp(Duration::from_secs(5), Duration::from_secs(480));
+
+        if let Ok(stream_fn) = instance.get_typed_func::<(i32, i32), i32>(&mut store, "rs_load_links_stream") {
+            let call_res =
+                tokio::time::timeout(deadline, stream_fn.call_async(&mut store, (ptr, len))).await;
+            ticker_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = ticker.join();
+            let rc = call_res
+                .map_err(|_| RustStreamError::ErrorLoading("rs_load_links_stream deadline exceeded".into()))?
+                .map_err(|e| RustStreamError::ErrorLoading(format!("rs_load_links_stream trap: {e}")))?;
+            if let Some(ref d) = dealloc {
+                let _ = d.call_async(&mut store, (ptr, len)).await;
+            }
+            if rc == 0 {
+                return Err(RustStreamError::ErrorLoading("rs_load_links_stream returned failure".into()));
+            }
+            return Ok(());
+        }
+
+        let func = instance
+            .get_typed_func::<(i32, i32), i64>(&mut store, "rs_load_links")
+            .map_err(|e| RustStreamError::Unsupported(format!("wasm export `rs_load_links`: {e}")))?;
+        let call_res = tokio::time::timeout(deadline, func.call_async(&mut store, (ptr, len))).await;
+        ticker_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = ticker.join();
+        let packed = call_res
+            .map_err(|_| RustStreamError::ErrorLoading("rs_load_links deadline exceeded".into()))?
+            .map_err(|e| RustStreamError::ErrorLoading(format!("rs_load_links trap: {e}")))?;
+        if let Some(ref d) = dealloc {
+            let _ = d.call_async(&mut store, (ptr, len)).await;
+        }
+        let out = read_packed(&memory, &store, packed)?;
+        if let Some(ref d) = dealloc {
+            let (op, ol) = unpack_ptr_len(packed);
+            if let (Ok(op), Ok(ol)) = (i32::try_from(op), i32::try_from(ol)) {
+                let _ = d.call_async(&mut store, (op, ol)).await;
+            }
+        }
+        if out.trim().is_empty() {
+            return Err(RustStreamError::ErrorLoading(format!(
+                "plugin `{}` returned empty response",
+                self.info.name
+            )));
+        }
+        let links: Vec<ExtractorLink> =
+            serde_json::from_str(&out).map_err(|e| RustStreamError::Parse(e.to_string()))?;
+        for link in links {
+            if sink.send(LinkEvent::Link(link)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn call_json<Req: Serialize, Res: for<'de> Deserialize<'de>>(
@@ -1122,6 +1501,23 @@ impl WasmPlugin {
             if let (Ok(op), Ok(ol)) = (i32::try_from(out_ptr), i32::try_from(out_len)) {
                 let _ = dealloc_fn.call_async(&mut *store, (op, ol)).await;
             }
+        }
+        if out.trim().is_empty() {
+            let missing_perms = {
+                let st = self.inner.try_lock();
+                st.map(|g| g.store.data().policy.allowed_domains.as_ref().is_some_and(|d| d.is_empty()))
+                    .unwrap_or(false)
+            };
+            if missing_perms {
+                return Err(RustStreamError::ErrorLoading(format!(
+                    "plugin `{}` has no network permissions; please reinstall it in Settings",
+                    self.info.name
+                )));
+            }
+            return Err(RustStreamError::ErrorLoading(format!(
+                "plugin `{}` returned empty response",
+                self.info.name
+            )));
         }
         serde_json::from_str(&out).map_err(|e| RustStreamError::Parse(e.to_string()))
     }
@@ -1207,6 +1603,22 @@ impl MainApi for WasmPlugin {
 
     async fn load_links(&self, data: &str) -> Result<Vec<ExtractorLink>, RustStreamError> {
         self.call_json("rs_load_links", &data).await
+    }
+
+    async fn load_links_stream(
+        &self,
+        data: &str,
+        sink: LinkSink,
+    ) -> Result<(), RustStreamError> {
+        self.run_load_links_stream(data, sink).await
+    }
+
+    fn load_links_timeout(&self) -> Option<Duration> {
+        Some(self.load_links_deadline)
+    }
+
+    fn allow_lan(&self) -> bool {
+        !self.policy.block_private_ips
     }
 }
 
@@ -1575,6 +1987,21 @@ mod tests {
 
         let direct = resolve_repo_url_candidates("https://example.com/repo.json");
         assert_eq!(direct, vec!["https://example.com/repo.json".to_string()]);
+
+        let no_scheme = resolve_repo_url_candidates("github.com/owner/repo");
+        assert!(no_scheme.contains(&"https://raw.githubusercontent.com/owner/repo/main/repo.json".to_string()));
+
+        let blob = resolve_repo_url_candidates("https://github.com/owner/repo/blob/dev/custom/repo.json");
+        assert_eq!(
+            blob,
+            vec!["https://raw.githubusercontent.com/owner/repo/dev/custom/repo.json".to_string()]
+        );
+
+        let tree_custom = resolve_repo_url_candidates("https://github.com/owner/repo/tree/dev");
+        assert_eq!(
+            tree_custom[0],
+            "https://raw.githubusercontent.com/owner/repo/dev/repo.json".to_string()
+        );
     }
 
     #[test]
@@ -1714,6 +2141,7 @@ mod tests {
 
         let mut allowed_policy = HostHttpPolicy::default();
         allowed_policy.allow_challenge_solver = true;
+        allowed_policy.allowed_domains = Some(vec!["1.1.1.1".into()]);
         let allowed = WasmPlugin::from_bytes_with_solver(
             &wasm,
             http,
@@ -1723,5 +2151,158 @@ mod tests {
         .unwrap();
         let raw_err = allowed.search("x", 1).await.unwrap_err().to_string();
         assert!(raw_err.contains("expected value") || raw_err.contains("invalid type"));
+    }
+
+    #[tokio::test]
+    async fn empty_allowlist_permits_https_and_permissions_persist_across_load_all() {
+        let empty_policy = HostHttpPolicy::from_permissions(&PluginPermissions::default());
+        assert!(empty_policy.allowed_domains.is_none());
+
+        let dir = std::env::temp_dir().join(format!("ruststream_perm_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mgr = PluginManager::new(&dir).unwrap();
+        let info_json = r#"{"name":"PermTest","mainUrl":"https://allowed.example","lang":"en","supportedTypes":["Movie"],"hasMainPage":false}"#;
+        let wat_src = format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 1024) "{info}")
+                (func (export "alloc") (param i32) (result i32) (i32.const 2048))
+                (func (export "rs_abi_version") (result i32) (i32.const 1))
+                (func (export "rs_info") (result i64) (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len}))))"#,
+            info = info_json.replace('"', "\\\""),
+            len = info_json.len(),
+        );
+        let wasm = wat::parse_str(&wat_src).unwrap();
+        let digest = sha256_hex(&wasm);
+        mgr.install_bytes_verified("PermTest", &wasm, &digest).unwrap();
+        mgr.save_permissions(
+            "PermTest",
+            &PluginPermissions {
+                allowed_domains: vec!["allowed.example".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let loaded = mgr.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        let restored = mgr.load_permissions("PermTest").unwrap();
+        assert_eq!(restored.allowed_domains, vec!["allowed.example"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_http_rejects_non_2xx_and_strips_auth_on_cross_origin_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        tokio::spawn(async move {
+            for i in 0..2 {
+                if let Ok((mut sock, _)) = origin.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = if i == 0 {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nnope".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/final\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let policy = HostHttpPolicy::permissive_for_tests();
+        let err = execute_host_http(&policy, "GET", &format!("http://{origin_addr}/403"), None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("403"));
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".into(), "Bearer secret".into());
+        hdrs.insert("Cookie".into(), "sid=123".into());
+        let body = execute_host_http(
+            &policy,
+            "GET",
+            &format!("http://{origin_addr}/redir"),
+            Some(&hdrs),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "ok");
+        let received = rx.await.unwrap().to_ascii_lowercase();
+        assert!(!received.contains("authorization:"));
+        assert!(!received.contains("cookie:"));
+        assert!(received.contains("user-agent: ruststream/"));
+    }
+
+    #[tokio::test]
+    async fn validate_media_url_blocks_file_loopback_and_private_ips() {
+        for bad in [
+            "file:///etc/passwd",
+            "http://127.0.0.1/video.mp4",
+            "http://10.0.0.1/video.mp4",
+            "http://192.168.1.10/video.mp4",
+            "http://[::1]/video.mp4",
+        ] {
+            assert!(validate_media_url(bad, false).await.is_err(), "{bad} should be blocked");
+        }
+    }
+
+    #[tokio::test]
+    async fn abi_v2_streams_links_and_subtitles_and_preserves_partial_on_failure() {
+        let info_json = r#"{"name":"StreamV2","mainUrl":"https://v2.test","lang":"en","supportedTypes":["Movie"],"hasMainPage":false}"#;
+        let link_json = r#"{"source":"V2","name":"1080p","url":"https://cdn.test/v.mp4","referer":"","quality":1080,"isM3u8":false,"headers":{}}"#;
+        let sub_json = r#"{"lang":"English","url":"https://cdn.test/en.vtt","headers":{}}"#;
+        let wat_src = format!(
+            r#"(module
+                (import "env" "host_emit_link" (func $emit_link (param i32 i32) (result i32)))
+                (import "env" "host_emit_subtitle" (func $emit_sub (param i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{info}")
+                (data (i32.const 2048) "{link}")
+                (data (i32.const 3072) "{sub}")
+                (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+                (func (export "rs_abi_version") (result i32) (i32.const 2))
+                (func (export "rs_info") (result i64)
+                    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {info_len})))
+                (func (export "rs_load_links_stream") (param i32 i32) (result i32)
+                    (drop (call $emit_link (i32.const 2048) (i32.const {link_len})))
+                    (drop (call $emit_sub (i32.const 3072) (i32.const {sub_len})))
+                    (i32.const 0))
+            )"#,
+            info = info_json.replace('"', "\\\""),
+            info_len = info_json.len(),
+            link = link_json.replace('"', "\\\""),
+            link_len = link_json.len(),
+            sub = sub_json.replace('"', "\\\""),
+            sub_len = sub_json.len(),
+        );
+        let wasm = wat::parse_str(&wat_src).unwrap();
+        let plugin = WasmPlugin::from_bytes(&wasm).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let res = plugin.load_links_stream("ep1", tx).await;
+        assert!(res.is_err());
+
+        let ev1 = rx.recv().await.unwrap();
+        let ev2 = rx.recv().await.unwrap();
+        assert!(matches!(ev1, LinkEvent::Link(ref l) if l.url == "https://cdn.test/v.mp4"));
+        assert!(matches!(ev2, LinkEvent::Subtitle(ref s) if s.lang == "English"));
     }
 }

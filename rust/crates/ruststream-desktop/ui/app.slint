@@ -284,6 +284,8 @@ export component AppWindow inherits Window {
     in-out property <bool> show-setup: false;
     in-out property <string> player-engine-label: "libmpv";
     in-out property <string> repo-url-input: "";
+    in-out property <bool> repo-loading: false;
+    in-out property <[string]> added-repos: [];
     in-out property <[PluginItem]> available-plugins: [];
     in-out property <[string]> installed-plugins: [];
 
@@ -338,6 +340,7 @@ export component AppWindow inherits Window {
     callback play-episode(string, string); // provider, episode_data
     callback toggle-bookmark();
     callback add-repo(string);
+    callback remove-repo(string);
     callback install-plugin(string, string, string); // internal_name, url, sha256
     callback uninstall-plugin(string);
     callback player-toggle-play();
@@ -452,14 +455,12 @@ export component AppWindow inherits Window {
                         width: 44px;
                         height: 44px;
                         border-radius: 12px;
-                        background: @linear-gradient(135deg, #3d50fa 0%, #6200ea 100%);
-                        Text {
-                            text: "RS";
-                            color: #ffffff;
-                            font-size: 16px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        clip: true;
+                        Image {
+                            source: @image-url("../../../../logo.jpg");
+                            width: 100%;
+                            height: 100%;
+                            image-fit: cover;
                         }
                     }
                 }
@@ -1199,12 +1200,39 @@ export component AppWindow inherits Window {
                                 height: 42px;
                                 text <=> repo-url-input;
                                 placeholder-text: "https://github.com/owner/repo";
-                                accepted(txt) => { root.add-repo(txt); }
+                                accepted(txt) => { if !repo-loading { root.add-repo(txt); } }
                             }
                             ActionButton {
-                                label: "Add Repo";
+                                label: repo-loading ? "Adding..." : "Add Repo";
                                 primary: true;
-                                clicked => { root.add-repo(repo-url-input); }
+                                clicked => { if !repo-loading { root.add-repo(repo-url-input); } }
+                            }
+                        }
+
+                        if added-repos.length > 0 : Rectangle {
+                            border-radius: 12px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                for repo in added-repos : HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 12px;
+                                    Text {
+                                        text: repo;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    ActionButton {
+                                        label: "Remove";
+                                        clicked => { root.remove-repo(repo); }
+                                    }
+                                }
                             }
                         }
 
@@ -1360,13 +1388,15 @@ export component AppWindow inherits Window {
     if toast-message != "" : Rectangle {
         x: parent.width - self.width - 24px;
         y: parent.height - (player-active ? 110px : 24px) - self.height;
-        width: 420px;
+        width: Math.min(420px, toast-content.preferred-width);
         min-height: 44px;
         border-radius: 10px;
         background: Theme.elevated;
-        border-width: 1px;
-        border-color: Theme.primary;
-        HorizontalLayout {
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { toast-message = ""; }
+        }
+        toast-content := HorizontalLayout {
             padding: 12px;
             Text {
                 text: toast-message;
