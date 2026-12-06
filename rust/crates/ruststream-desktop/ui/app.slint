@@ -298,6 +298,9 @@ export component AppWindow inherits Window {
     in-out property <bool> detail-bookmarked: false;
     in-out property <image> detail-poster;
     in-out property <[EpisodeItem]> detail-episodes: [];
+    in-out property <[string]> detail-seasons: [];
+    in-out property <string> selected-season: "";
+    callback select-season(string);
 
     // Player Bar
     in-out property <bool> player-active: false;
@@ -331,6 +334,21 @@ export component AppWindow inherits Window {
 
     // Toast
     in-out property <string> toast-message: "";
+
+    // Sources loading modal
+    in-out property <bool> sources-loading: false;
+    in-out property <string> sources-loading-title: "";
+    callback cancel-play-loading();
+
+    // Plugin install confirmation modal
+    in-out property <bool> confirm-install-open: false;
+    in-out property <string> confirm-install-name: "";
+    in-out property <string> confirm-install-version: "";
+    in-out property <string> confirm-install-url: "";
+    in-out property <string> confirm-install-sha256: "";
+    in-out property <string> confirm-install-domains: "";
+    in-out property <string> confirm-install-perms: "";
+    callback confirm-install-respond(bool);
 
     // Callbacks
     callback select-provider(string);
@@ -672,47 +690,84 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Text {
-                            text: "Episodes (" + detail-episodes.length + ")";
-                            color: Theme.text;
-                            font-size: 18px;
-                            font-weight: 700;
-                        }
+                        if !(detail-type == "Movie" && detail-episodes.length <= 1) : VerticalLayout {
+                            spacing: 12px;
 
-                        VerticalLayout {
-                            spacing: 10px;
-                            for ep in detail-episodes : Rectangle {
-                                height: 64px;
-                                border-radius: 10px;
-                                background: Theme.surface;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                HorizontalLayout {
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    alignment: space-between;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        spacing: 3px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Episodes (" + detail-episodes.length + ")";
+                                    color: Theme.text;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if detail-seasons.length > 1 : HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                for s in detail-seasons : Rectangle {
+                                    height: 30px;
+                                    border-radius: 15px;
+                                    border-width: 1px;
+                                    border-color: s == selected-season ? Theme.primary : Theme.border;
+                                    background: s == selected-season ? Theme.primary : Theme.surface;
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
                                         Text {
-                                            text: ep.name;
-                                            color: Theme.text;
-                                            font-size: 14px;
-                                            font-weight: 700;
-                                        }
-                                        Text {
-                                            text: ep.subtitle;
-                                            color: Theme.muted;
+                                            text: s;
+                                            color: s == selected-season ? Theme.on-primary : Theme.muted;
                                             font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
                                         }
                                     }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        ActionButton {
-                                            icon-path: "M8 5v14l11-7z";
-                                            label: "Play";
-                                            primary: true;
-                                            clicked => { root.play-episode(detail-provider, ep.data); }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.selected-season = s; }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                for ep in detail-episodes : Rectangle {
+                                    visible: selected-season == "" || ep.subtitle == selected-season;
+                                    height: self.visible ? 64px : 0px;
+                                    clip: true;
+                                    border-radius: 10px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        alignment: space-between;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 3px;
+                                            Text {
+                                                text: ep.name;
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: ep.subtitle;
+                                                color: Theme.muted;
+                                                font-size: 12px;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            ActionButton {
+                                                icon-path: "M8 5v14l11-7z";
+                                                label: "Play";
+                                                primary: true;
+                                                clicked => { root.play-episode(detail-provider, ep.data); }
+                                            }
                                         }
                                     }
                                 }
@@ -764,10 +819,8 @@ export component AppWindow inherits Window {
                                     font-weight: 800;
                                 }
 
-                                Text {
-                                    text: has-hero
-                                        ? "Powered by RustStream Core · Extensions, SQLite Library, DoH Networking & libmpv Playback."
-                                        : "Install a WASM extension or select a provider to load your home feed.";
+                                if !has-hero : Text {
+                                    text: "Install a WASM extension or select a provider to load your home feed.";
                                     color: Theme.muted;
                                     font-size: 14px;
                                     wrap: word-wrap;
@@ -1384,25 +1437,203 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Sources Loading Overlay (CloudStream-style)
+    if sources-loading : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg.transparentize(0.28);
+        TouchArea { }
+
+        Rectangle {
+            width: 340px;
+            height: loading-col.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000070;
+            drop-shadow-offset-y: 8px;
+
+            loading-col := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: "Loading links...";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                if sources-loading-title != "" : Text {
+                    text: sources-loading-title;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.elevated;
+                    clip: true;
+
+                    Rectangle {
+                        width: 96px;
+                        height: parent.height;
+                        border-radius: 2px;
+                        background: Theme.primary;
+                        x: (parent.width - self.width) * (0.5 + 0.5 * Math.sin(animation-tick() / 1s * 240deg));
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    padding-top: 4px;
+                    ActionButton {
+                        label: "Cancel";
+                        clicked => { root.cancel-play-loading(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Plugin Install Confirmation Overlay
+    if confirm-install-open : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg.transparentize(0.28);
+        TouchArea { }
+
+        Rectangle {
+            width: 420px;
+            height: install-col.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000070;
+            drop-shadow-offset-y: 8px;
+
+            install-col := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Install Plugin";
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: confirm-install-name + " · v" + confirm-install-version;
+                        color: Theme.primary;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: meta-col.preferred-height;
+                    meta-col := VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text {
+                            text: "Source: " + confirm-install-url;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "SHA-256: " + confirm-install-sha256;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Domains: " + confirm-install-domains;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: confirm-install-perms;
+                            color: Theme.muted;
+                            font-size: 11px;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    ActionButton {
+                        label: "Cancel";
+                        clicked => { root.confirm-install-respond(false); }
+                    }
+                    ActionButton {
+                        label: "Install";
+                        primary: true;
+                        clicked => { root.confirm-install-respond(true); }
+                    }
+                }
+            }
+        }
+    }
+
     // Toast overlay
     if toast-message != "" : Rectangle {
-        x: parent.width - self.width - 24px;
-        y: parent.height - (player-active ? 110px : 24px) - self.height;
-        width: Math.min(420px, toast-content.preferred-width);
-        min-height: 44px;
-        border-radius: 10px;
-        background: Theme.elevated;
-        TouchArea {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - (player-active ? 104px : 28px) - self.height;
+        width: toast-content.preferred-width;
+        height: Math.max(36px, toast-content.preferred-height);
+        border-radius: 18px;
+        background: toast-ta.has-hover ? Theme.elevated : Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000060;
+        drop-shadow-offset-y: 4px;
+        toast-ta := TouchArea {
             mouse-cursor: pointer;
             clicked => { toast-message = ""; }
         }
         toast-content := HorizontalLayout {
-            padding: 12px;
+            padding-left: 14px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.primary;
+                }
+            }
             Text {
+                max-width: 400px;
                 text: toast-message;
                 color: Theme.text;
                 font-size: 12px;
-                font-weight: 600;
+                font-weight: 500;
                 vertical-alignment: center;
                 wrap: word-wrap;
             }

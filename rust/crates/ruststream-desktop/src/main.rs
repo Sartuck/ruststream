@@ -21,49 +21,67 @@ use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Shar
 
 slint::include_modules!();
 
-struct NativeInstallConfirmer;
+struct UiInstallConfirmer {
+    ui_weak: Mutex<Option<slint::Weak<AppWindow>>>,
+    pending: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+impl UiInstallConfirmer {
+    fn new() -> Self {
+        Self {
+            ui_weak: Mutex::new(None),
+            pending: Mutex::new(None),
+        }
+    }
+
+    fn respond(&self, accepted: bool) {
+        if let Some(tx) = self.pending.lock().unwrap().take() {
+            let _ = tx.send(accepted);
+        }
+    }
+}
 
 #[async_trait]
-impl InstallConfirmer for NativeInstallConfirmer {
+impl InstallConfirmer for UiInstallConfirmer {
     async fn confirm_install(&self, entry: &PluginEntry) -> bool {
+        let Some(weak) = self.ui_weak.lock().unwrap().clone() else {
+            return false;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Some(prev) = self.pending.lock().unwrap().replace(tx) {
+            let _ = prev.send(false);
+        }
+        let name = entry.name.clone();
+        let version = entry.version.to_string();
+        let url = entry.url.clone();
+        let sha256 = entry.sha256.clone().unwrap_or_else(|| "<missing>".into());
         let domains = if entry.permissions.allowed_domains.is_empty() {
             "Any HTTPS domain (unrestricted)".to_string()
         } else {
             entry.permissions.allowed_domains.join(", ")
         };
-        let msg = format!(
-            "Install RustStream plugin?\n\nName: {} (v{})\nURL: {}\nSHA-256: {}\nAllowed Domains: {}\nCookies: {} | Storage: {}",
-            entry.name,
-            entry.version,
-            entry.url,
-            entry.sha256.as_deref().unwrap_or("<missing>"),
-            domains,
-            entry.permissions.allow_cookies,
-            entry.permissions.allow_storage,
+        let perms = format!(
+            "Cookies: {}  ·  Storage: {}",
+            if entry.permissions.allow_cookies { "Allowed" } else { "Off" },
+            if entry.permissions.allow_storage { "Allowed" } else { "Off" },
         );
-        tokio::task::spawn_blocking(move || confirm_native_dialog("RustStream Plugin Install", &msg))
-            .await
-            .unwrap_or(false)
+        if slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_confirm_install_name(name.into());
+                ui.set_confirm_install_version(version.into());
+                ui.set_confirm_install_url(url.into());
+                ui.set_confirm_install_sha256(sha256.into());
+                ui.set_confirm_install_domains(domains.into());
+                ui.set_confirm_install_perms(perms.into());
+                ui.set_confirm_install_open(true);
+            }
+        })
+        .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
-}
-
-#[cfg(target_os = "windows")]
-fn confirm_native_dialog(title: &str, message: &str) -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
-    }
-    const MB_YESNO: u32 = 0x0000_0004;
-    const MB_ICONQUESTION: u32 = 0x0000_0020;
-    const IDYES: i32 = 6;
-    let text_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { MessageBoxW(0, text_w.as_ptr(), title_w.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn confirm_native_dialog(_title: &str, _message: &str) -> bool {
-    false
 }
 
 fn apply_theme(ui: &AppWindow, settings: &Settings) {
@@ -294,30 +312,75 @@ fn sync_state_to_ui(
     ui.set_providers(model_rc(providers));
     ui.set_active_provider(state.active_provider.clone().unwrap_or_default().into());
 
+    let to_card = |item: &ruststream_core::models::SearchResponse| MediaCard {
+        name: item.name.clone().into(),
+        url: item.url.clone().into(),
+        api_name: item.api_name.clone().into(),
+        media_type: format!("{:?}", item.tv_type).into(),
+        quality: item.quality.clone().unwrap_or_default().into(),
+        year: item.year.map(|y| y.to_string()).unwrap_or_default().into(),
+        poster: cached_poster(cache, item.poster_url.as_deref()),
+    };
+
     let home_rows: Vec<HomeRow> = state
         .home
         .as_ref()
         .map(|h| {
-            h.items
+            let mut rows: Vec<HomeRow> = h
+                .items
                 .iter()
+                .filter(|r| !r.list.is_empty())
                 .map(|row| HomeRow {
                     name: row.name.clone().into(),
-                    cards: model_rc(
-                        row.list
-                            .iter()
-                            .map(|item| MediaCard {
-                                name: item.name.clone().into(),
-                                url: item.url.clone().into(),
-                                api_name: item.api_name.clone().into(),
-                                media_type: format!("{:?}", item.tv_type).into(),
-                                quality: item.quality.clone().unwrap_or_default().into(),
-                                year: item.year.map(|y| y.to_string()).unwrap_or_default().into(),
-                                poster: cached_poster(cache, item.poster_url.as_deref()),
-                            })
-                            .collect(),
-                    ),
+                    cards: model_rc(row.list.iter().map(to_card).collect()),
                 })
-                .collect()
+                .collect();
+
+            if h.items.len() == 1 {
+                use ruststream_core::models::TvType;
+                let single = &h.items[0];
+                let buckets: [(&str, fn(TvType) -> bool); 7] = [
+                    ("Movies", |t| matches!(t, TvType::Movie)),
+                    ("TV Shows", |t| matches!(t, TvType::TvSeries)),
+                    ("Anime", |t| matches!(t, TvType::Anime | TvType::AnimeMovie | TvType::Ova)),
+                    ("Asian Drama", |t| matches!(t, TvType::AsianDrama)),
+                    ("Documentaries", |t| matches!(t, TvType::Documentary)),
+                    ("Live", |t| matches!(t, TvType::Live)),
+                    ("More", |t| !matches!(
+                        t,
+                        TvType::Movie
+                            | TvType::TvSeries
+                            | TvType::Anime
+                            | TvType::AnimeMovie
+                            | TvType::Ova
+                            | TvType::AsianDrama
+                            | TvType::Documentary
+                            | TvType::Live
+                    )),
+                ];
+                let mut split_rows = Vec::new();
+                for (label, pred) in buckets {
+                    if single.name.eq_ignore_ascii_case(label) {
+                        continue;
+                    }
+                    let cards: Vec<MediaCard> = single
+                        .list
+                        .iter()
+                        .filter(|item| pred(item.tv_type))
+                        .map(to_card)
+                        .collect();
+                    if !cards.is_empty() {
+                        split_rows.push(HomeRow {
+                            name: label.into(),
+                            cards: model_rc(cards),
+                        });
+                    }
+                }
+                if split_rows.len() > 1 {
+                    rows.extend(split_rows);
+                }
+            }
+            rows
         })
         .unwrap_or_default();
 
@@ -328,19 +391,7 @@ fn sync_state_to_ui(
         .and_then(|r| r.list.first())
     {
         ui.set_has_hero(true);
-        ui.set_hero_item(MediaCard {
-            name: first_card.name.clone().into(),
-            url: first_card.url.clone().into(),
-            api_name: first_card.api_name.clone().into(),
-            media_type: format!("{:?}", first_card.tv_type).into(),
-            quality: first_card.quality.clone().unwrap_or_default().into(),
-            year: first_card
-                .year
-                .map(|y| y.to_string())
-                .unwrap_or_default()
-                .into(),
-            poster: cached_poster(cache, first_card.poster_url.as_deref()),
-        });
+        ui.set_hero_item(to_card(first_card));
     } else {
         ui.set_has_hero(false);
     }
@@ -454,6 +505,16 @@ fn sync_state_to_ui(
                 data: ep.data.clone().into(),
             })
             .collect();
+        let mut seasons: Vec<SharedString> = Vec::new();
+        for ep in &eps {
+            if !seasons.iter().any(|s| s == &ep.subtitle) {
+                seasons.push(ep.subtitle.clone());
+            }
+        }
+        if open_detail || !seasons.iter().any(|s| s == &ui.get_selected_season()) {
+            ui.set_selected_season(seasons.first().cloned().unwrap_or_default());
+        }
+        ui.set_detail_seasons(model_rc(seasons));
         ui.set_detail_episodes(model_rc(eps));
         if open_detail {
             ui.set_showing_detail(true);
@@ -553,6 +614,23 @@ struct UiSession {
     active_episode_index: Option<usize>,
     active_link_index: usize,
     last_state: AppState,
+    play_generation: u64,
+    play_task: Option<tokio::task::AbortHandle>,
+}
+
+fn format_loading_title(session: &UiSession) -> String {
+    let Some(detail) = session.last_state.detail.as_ref() else {
+        return "Checking sources...".into();
+    };
+    if let Some(ep_name) = session
+        .active_episode_index
+        .and_then(|i| detail.episodes.get(i))
+        .and_then(|e| e.name.as_deref())
+        .filter(|n| !n.is_empty())
+    {
+        return format!("{} · {}", detail.name, ep_name);
+    }
+    detail.name.clone()
 }
 
 fn dispatch_async(
@@ -566,23 +644,54 @@ fn dispatch_async(
     open_detail: bool,
     toast: Option<String>,
 ) {
+    let is_play = matches!(event, AppEvent::PlayEpisode { .. });
+    let play_gen = if is_play {
+        let (gen, title) = {
+            let mut s = session.lock().unwrap();
+            if let Some(handle) = s.play_task.take() {
+                handle.abort();
+            }
+            s.play_generation = s.play_generation.wrapping_add(1);
+            (s.play_generation, format_loading_title(&s))
+        };
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_sources_loading_title(title.into());
+            ui.set_sources_loading(true);
+        }
+        Some(gen)
+    } else {
+        None
+    };
+
     let rt_c = rt.clone();
     let ctrl = Arc::clone(ctrl);
     let http = http.clone();
     let cache = Arc::clone(cache);
-    let session = Arc::clone(session);
-    rt.spawn(async move {
-        match ctrl.dispatch(event).await {
+    let session_c = Arc::clone(session);
+    let ui_weak_c = ui_weak.clone();
+    let handle = rt.spawn(async move {
+        let res = ctrl.dispatch(event).await;
+        if let Some(gen) = play_gen {
+            let mut s = session_c.lock().unwrap();
+            if s.play_generation != gen {
+                return;
+            }
+            s.play_task = None;
+        }
+        match res {
             Ok(state) => {
                 let link_idx = {
-                    let mut s = session.lock().unwrap();
+                    let mut s = session_c.lock().unwrap();
                     s.last_state = state.clone();
                     s.active_link_index
                 };
-                spawn_missing_posters(&rt_c, &http, &cache, &session, &ui_weak, &state);
+                spawn_missing_posters(&rt_c, &http, &cache, &session_c, &ui_weak_c, &state);
                 let cache_ui = Arc::clone(&cache);
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_weak.upgrade() {
+                    if let Some(ui) = ui_weak_c.upgrade() {
+                        if play_gen.is_some() {
+                            ui.set_sources_loading(false);
+                        }
                         sync_state_to_ui(&ui, &state, &cache_ui, open_detail, link_idx);
                         if let Some(msg) = toast {
                             set_timed_toast(&ui, msg.into());
@@ -593,13 +702,19 @@ fn dispatch_async(
             Err(err) => {
                 let msg = err.to_string();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_weak.upgrade() {
+                    if let Some(ui) = ui_weak_c.upgrade() {
+                        if play_gen.is_some() {
+                            ui.set_sources_loading(false);
+                        }
                         set_timed_toast(&ui, msg.into());
                     }
                 });
             }
         }
     });
+    if is_play {
+        session.lock().unwrap().play_task = Some(handle.abort_handle());
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -620,10 +735,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let player_ref = Arc::clone(&player);
 
+    let confirmer = Arc::new(UiInstallConfirmer::new());
     let ctrl = Arc::new(rt.block_on(async {
         let ctrl = AppController::new_with_plugins_dir(storage, player, plugins_dir)
             .await?
-            .with_install_confirmer(Arc::new(NativeInstallConfirmer));
+            .with_install_confirmer(Arc::clone(&confirmer) as Arc<dyn InstallConfirmer>);
         if ctrl.state().await.providers.is_empty() {
             ctrl.register_provider(Arc::new(SampleCatalog)).await;
         }
@@ -650,6 +766,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .renderer_name("femtovg".into())
         .select();
     let ui = AppWindow::new()?;
+    *confirmer.ui_weak.lock().unwrap() = Some(ui.as_weak());
+    {
+        let confirmer_c = Arc::clone(&confirmer);
+        let weak = ui.as_weak();
+        ui.on_confirm_install_respond(move |accepted| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_confirm_install_open(false);
+            }
+            confirmer_c.respond(accepted);
+        });
+    }
     ui.set_player_engine_label(engine_label.into());
     apply_theme(&ui, &initial_state.settings);
     sync_state_to_ui(&ui, &initial_state, &image_cache, false, 0);
@@ -886,6 +1013,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 false,
                 None,
             );
+        });
+    }
+
+    {
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        ui.on_cancel_play_loading(move || {
+            {
+                let mut s = sess_c.lock().unwrap();
+                s.play_generation = s.play_generation.wrapping_add(1);
+                if let Some(handle) = s.play_task.take() {
+                    handle.abort();
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sources_loading(false);
+            }
         });
     }
 
