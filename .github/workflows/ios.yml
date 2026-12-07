@@ -1,0 +1,27 @@
+name: iOS Build
+
+on:
+  push:
+    branches: [main, WasmPlugin-Work, ios]
+  pull_request:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim,aarch64-apple-ios
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Rust FFI staticlib (iOS Simulator)
+        run: |
+          cargo build --manifest-path rust/Cargo.toml -p ruststream-ffi --release --target aarch64-apple-ios-sim
+          mkdir -p ios/Libs
+          cp rust/target/aarch64-apple-ios-sim/release/libruststream_ffi.a ios/Libs/
+      - name: Generate Xcode project & build iOS app
+        run: |
+          cd ios
+          xcodegen generate
+          xcodebuild -project RustStream.xcodeproj -scheme RustStream -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build

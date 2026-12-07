@@ -1,0 +1,26 @@
+name: RustStream
+options:
+  bundleIdPrefix: com.ruststream
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  RustStream:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ruststream.ios
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: YES
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/../rust/crates/ruststream-ffi"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/Libs"
+        OTHER_LDFLAGS: "-lruststream_ffi"
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework

@@ -896,6 +896,10 @@ impl WasmPlugin {
         let mut config = Config::new();
         config.async_support(true);
         config.epoch_interruption(true);
+        #[cfg(target_os = "ios")]
+        config
+            .target("pulley64")
+            .map_err(|e| RustStreamError::ErrorLoading(format!("wasm pulley target: {e}")))?;
         let engine = Engine::new(&config)
             .map_err(|e| RustStreamError::ErrorLoading(format!("wasm engine: {e}")))?;
         let module = Module::new(&engine, bytes)

@@ -1,0 +1,4 @@
+module RustStreamFFI {
+    header "ruststream.h"
+    export *
+}

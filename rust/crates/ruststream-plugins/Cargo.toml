@@ -20,3 +20,6 @@ wasmtime.workspace = true
 
 [dev-dependencies]
 wat.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+wasmtime = { workspace = true, features = ["pulley"] }

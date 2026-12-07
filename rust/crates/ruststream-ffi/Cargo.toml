@@ -1,0 +1,18 @@
+[package]
+name = "ruststream-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+async-trait.workspace = true
+ruststream-app = { path = "../ruststream-app" }
+ruststream-player = { path = "../ruststream-player" }
+ruststream-plugins = { path = "../ruststream-plugins" }
+ruststream-storage = { path = "../ruststream-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
