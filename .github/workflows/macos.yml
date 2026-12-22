@@ -19,13 +19,7 @@ jobs:
       - name: Build RustStream.app
         run: rust/packaging/macos/bundle.sh
       - name: Check that it starts with its own libmpv
-        run: |
-          DYLD_PRINT_LIBRARIES=1 rust/target/macos/RustStream.app/Contents/MacOS/RustStream > app.log 2>&1 &
-          pid=$!
-          sleep 15
-          kill -0 $pid || { cat app.log; exit 1; }
-          kill $pid
-          grep 'RustStream.app/Contents/Frameworks/libmpv.2.dylib' app.log || { cat app.log; exit 1; }
+        run: rust/packaging/macos/check-start.sh
       - uses: actions/upload-artifact@v4
         with:
           name: RustStream-macos
