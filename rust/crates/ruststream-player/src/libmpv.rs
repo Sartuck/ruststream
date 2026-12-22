@@ -436,7 +436,11 @@ fn candidate_library_names() -> Vec<String> {
     #[cfg(target_os = "windows")]
     names.extend(["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"].map(str::to_string));
     #[cfg(target_os = "macos")]
-    names.extend(["libmpv.2.dylib", "libmpv.dylib"].map(str::to_string));
+    names.extend(
+        // The first is the copy inside RustStream.app.
+        ["@executable_path/../Frameworks/libmpv.2.dylib", "libmpv.2.dylib", "libmpv.dylib"]
+            .map(str::to_string),
+    );
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     names.extend(["libmpv.so.2", "libmpv.so"].map(str::to_string));
     names

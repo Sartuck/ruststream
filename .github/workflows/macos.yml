@@ -1,0 +1,32 @@
+name: macOS app
+
+on:
+  push:
+    branches: [master, macos]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: brew install mpv dylibbundler librsvg
+      - name: Run player tests
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p ruststream-player
+      - name: Build RustStream.app
+        run: rust/packaging/macos/bundle.sh
+      - name: Check that it starts with its own libmpv
+        run: |
+          DYLD_PRINT_LIBRARIES=1 rust/target/macos/RustStream.app/Contents/MacOS/RustStream > app.log 2>&1 &
+          pid=$!
+          sleep 15
+          kill -0 $pid || { cat app.log; exit 1; }
+          kill $pid
+          grep 'RustStream.app/Contents/Frameworks/libmpv.2.dylib' app.log || { cat app.log; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustStream-macos
+          path: rust/target/macos/*.zip

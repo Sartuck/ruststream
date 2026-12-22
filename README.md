@@ -46,6 +46,19 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 cargo run --manifest-path rust/Cargo.toml -p ruststream-cli -- search "test"
 ```
 
+### macOS app
+
+On an Apple Silicon Mac, this builds `rust/target/macos/RustStream.app` with libmpv included:
+
+```bash
+brew install mpv dylibbundler librsvg
+rust/packaging/macos/bundle.sh
+```
+
+The app needs the macOS version it was built on, or newer. It is not notarized, so on another Mac the first launch has to be allowed under System Settings > Privacy & Security.
+
+To use `cargo run` instead, set `RUSTSTREAM_LIBMPV="$(brew --prefix)/lib/libmpv.2.dylib"`.
+
 ## Copyright Note
 
 Extensions and third-party sources are not officially moderated or endorsed by RustStream; if you are a copyright owner and identify an extension that breaches your copyright, please contact the extension repository maintainer.
