@@ -198,7 +198,7 @@ impl DeclarativeProvider {
         Ok(Self { spec, http })
     }
 
-    fn parse_items(&self, html: &str, page_spec: &PageSpec) -> Result<Vec<SearchResponse>, RustStreamError> {
+    fn parse_items(&self, html: &str, page_url: &str, page_spec: &PageSpec) -> Result<Vec<SearchResponse>, RustStreamError> {
         let doc = Html::parse_document(html);
         let item_sel = check_selector(&page_spec.item_selector, "itemSelector")?;
         let url_attr = page_spec.url_attr.as_deref().unwrap_or("href");
@@ -213,14 +213,14 @@ impl DeclarativeProvider {
             let Some(raw_url) = extract_from_el(item, &page_spec.url_selector, Some(url_attr)) else {
                 continue;
             };
-            let Ok(url) = fix_url(&self.spec.main_url, &raw_url) else {
+            let Ok(url) = fix_url(page_url, &raw_url) else {
                 continue;
             };
             let poster_url = page_spec
                 .poster_selector
                 .as_deref()
                 .and_then(|ps| extract_from_el(item, ps, Some(poster_attr)))
-                .and_then(|p| fix_url(&self.spec.main_url, &p).ok());
+                .and_then(|p| fix_url(page_url, &p).ok());
             out.push(SearchResponse {
                 name,
                 url,
@@ -243,6 +243,7 @@ impl MainApi for DeclarativeProvider {
             lang: self.spec.lang.clone(),
             supported_types: self.spec.tv_types.clone(),
             has_main_page: self.spec.main_page.is_some(),
+            main_pages: Vec::new(),
         }
     }
 
@@ -256,7 +257,7 @@ impl MainApi for DeclarativeProvider {
         };
         let url = render_template(&page_spec.url_template, &self.spec.main_url, "", page);
         let html = self.http.get_text(&url, None).await?;
-        let list = self.parse_items(&html, page_spec)?;
+        let list = self.parse_items(&html, &url, page_spec)?;
         Ok(HomePageResponse {
             items: vec![HomePageList {
                 name: page_spec
@@ -276,7 +277,7 @@ impl MainApi for DeclarativeProvider {
         };
         let url = render_template(&page_spec.url_template, &self.spec.main_url, query, page);
         let html = self.http.get_text(&url, None).await?;
-        self.parse_items(&html, page_spec)
+        self.parse_items(&html, &url, page_spec)
     }
 
     async fn load(&self, url: &str) -> Result<LoadResponse, RustStreamError> {
@@ -303,7 +304,7 @@ impl MainApi for DeclarativeProvider {
             .and_then(|s| Selector::parse(s).ok())
             .and_then(|sel| doc.select(&sel).next())
             .and_then(|e| e.value().attr("src"))
-            .and_then(|s| fix_url(&self.spec.main_url, s).ok());
+            .and_then(|s| fix_url(url, s).ok());
 
         let mut episodes = Vec::new();
         if let Some(ref ep_sel_str) = load_spec.episode_selector {
@@ -315,7 +316,7 @@ impl MainApi for DeclarativeProvider {
                 let Some(ep_url) = extract_from_el(el, ep_url_sel, Some(ep_url_attr)) else {
                     continue;
                 };
-                let Ok(ep_data) = fix_url(&self.spec.main_url, &ep_url) else {
+                let Ok(ep_data) = fix_url(url, &ep_url) else {
                     continue;
                 };
                 let ep_name = extract_from_el(el, ep_name_sel, None);
@@ -459,6 +460,21 @@ mod tests {
 
         let rendered = render_template("https://ex.test/s?q={query}&p={page}", "https://ex.test", "a & b#1", 2);
         assert_eq!(rendered, "https://ex.test/s?q=a+%26+b%231&p=2");
+    }
+
+    #[test]
+    fn relative_links_resolve_against_the_page_not_the_site_root() {
+        let nginx = include_str!("../../../extensions/declarative/nginx-autoindex.provider.json");
+        let prov = DeclarativeProvider::from_json(nginx).unwrap();
+        let page = prov.spec.main_page.clone().unwrap();
+        let items = prov
+            .parse_items(
+                r#"<pre><a href="bbb.mp4">bbb.mp4</a></pre>"#,
+                "https://media.example.org/movies/",
+                &page,
+            )
+            .unwrap();
+        assert_eq!(items[0].url, "https://media.example.org/movies/bbb.mp4");
     }
 
     #[tokio::test]

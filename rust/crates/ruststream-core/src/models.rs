@@ -30,8 +30,8 @@ impl<'de> Deserialize<'de> for TvType {
     {
         let raw = String::deserialize(deserializer)?;
         Ok(match raw.trim().to_ascii_lowercase().as_str() {
-            "movie" => TvType::Movie,
-            "tvseries" | "tv_series" | "series" => TvType::TvSeries,
+            "movie" | "movies" | "film" => TvType::Movie,
+            "tvseries" | "tv_series" | "series" | "tv" | "tvshow" | "tv_show" | "tv show" | "shows" => TvType::TvSeries,
             "anime" => TvType::Anime,
             "animemovie" | "anime_movie" => TvType::AnimeMovie,
             "ova" => TvType::Ova,
@@ -83,7 +83,7 @@ pub struct SearchResponse {
     pub name: String,
     pub url: String,
     pub api_name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", alias = "tvType", alias = "tv_type")]
     pub tv_type: TvType,
     pub poster_url: Option<String>,
     pub poster_headers: HashMap<String, String>,
@@ -114,7 +114,7 @@ pub struct LoadResponse {
     pub name: String,
     pub url: String,
     pub api_name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", alias = "tvType", alias = "tv_type")]
     pub tv_type: TvType,
     pub poster_url: Option<String>,
     pub background_poster_url: Option<String>,

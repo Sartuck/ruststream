@@ -154,31 +154,7 @@ impl Storage {
     }
 
     pub fn upsert_bookmark(&self, b: &Bookmark) -> Result<(), RustStreamError> {
-        let tv_type = serde_json::to_string(&b.tv_type)
-            .map_err(|e| RustStreamError::Parse(e.to_string()))?;
-        self.lock()?
-            .execute(
-                "INSERT INTO bookmarks (url, api_name, name, tv_type, poster_url, watch_status, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(url) DO UPDATE SET
-                   api_name = excluded.api_name,
-                   name = excluded.name,
-                   tv_type = excluded.tv_type,
-                   poster_url = excluded.poster_url,
-                   watch_status = excluded.watch_status,
-                   updated_at = excluded.updated_at",
-                params![
-                    b.url,
-                    b.api_name,
-                    b.name,
-                    tv_type,
-                    b.poster_url,
-                    b.watch_status.as_str(),
-                    b.updated_at
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        write_bookmark(&*self.lock()?, b)
     }
 
     pub fn remove_bookmark(&self, url: &str) -> Result<(), RustStreamError> {
@@ -219,19 +195,14 @@ impl Storage {
         duration_ms: u64,
         updated_at: i64,
     ) -> Result<(), RustStreamError> {
-        self.lock()?
-            .execute(
-                "INSERT INTO history (media_url, episode_data, position_ms, duration_ms, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(media_url) DO UPDATE SET
-                   episode_data = excluded.episode_data,
-                   position_ms = excluded.position_ms,
-                   duration_ms = excluded.duration_ms,
-                   updated_at = excluded.updated_at",
-                params![media_url, episode_data, position_ms as i64, duration_ms as i64, updated_at],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        let pos = ResumePosition {
+            media_url: media_url.into(),
+            episode_data: episode_data.into(),
+            position_ms,
+            duration_ms,
+            updated_at,
+        };
+        write_resume(&*self.lock()?, &pos)
     }
 
     pub fn get_resume(&self, media_url: &str) -> Result<Option<ResumePosition>, RustStreamError> {
@@ -261,14 +232,7 @@ impl Storage {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), RustStreamError> {
-        self.lock()?
-            .execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        write_setting(&*self.lock()?, key, value)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, RustStreamError> {
@@ -341,23 +305,63 @@ impl Storage {
     pub fn import_backup(&self, json: &str) -> Result<(), RustStreamError> {
         let payload: BackupPayload =
             serde_json::from_str(json).map_err(|e| RustStreamError::Parse(e.to_string()))?;
+        // All or nothing, under one lock: dropping `tx` after an error undoes this restore only.
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
         for bm in &payload.bookmarks {
-            self.upsert_bookmark(bm)?;
+            write_bookmark(&tx, bm)?;
         }
         for pos in &payload.history {
-            self.set_resume(
-                &pos.media_url,
-                &pos.episode_data,
-                pos.position_ms,
-                pos.duration_ms,
-                pos.updated_at,
-            )?;
+            write_resume(&tx, pos)?;
         }
         for (k, v) in &payload.settings {
-            self.set_setting(k, v)?;
+            write_setting(&tx, k, v)?;
         }
-        Ok(())
+        tx.commit().map_err(db_err)
     }
+}
+
+fn write_bookmark(conn: &Connection, b: &Bookmark) -> Result<(), RustStreamError> {
+    let tv_type = serde_json::to_string(&b.tv_type).map_err(|e| RustStreamError::Parse(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO bookmarks (url, api_name, name, tv_type, poster_url, watch_status, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(url) DO UPDATE SET
+           api_name = excluded.api_name,
+           name = excluded.name,
+           tv_type = excluded.tv_type,
+           poster_url = excluded.poster_url,
+           watch_status = excluded.watch_status,
+           updated_at = excluded.updated_at",
+        params![b.url, b.api_name, b.name, tv_type, b.poster_url, b.watch_status.as_str(), b.updated_at],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn write_resume(conn: &Connection, p: &ResumePosition) -> Result<(), RustStreamError> {
+    conn.execute(
+        "INSERT INTO history (media_url, episode_data, position_ms, duration_ms, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(media_url) DO UPDATE SET
+           episode_data = excluded.episode_data,
+           position_ms = excluded.position_ms,
+           duration_ms = excluded.duration_ms,
+           updated_at = excluded.updated_at",
+        params![p.media_url, p.episode_data, p.position_ms as i64, p.duration_ms as i64, p.updated_at],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), RustStreamError> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 fn db_err(e: rusqlite::Error) -> RustStreamError {
@@ -484,6 +488,19 @@ mod tests {
             "ep-3"
         );
         assert_eq!(dst.get_setting("theme").unwrap().as_deref(), Some("dark"));
+
+        // Settings are written last; when that fails, nothing before it may stay.
+        let broken = Storage::open_in_memory().unwrap();
+        broken
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )
+            .unwrap();
+        assert!(broken.import_backup(&json).is_err());
+        assert!(broken.list_bookmarks(None).unwrap().is_empty());
+        assert!(broken.get_resume("https://mock.test/a").unwrap().is_none());
     }
 
     #[test]

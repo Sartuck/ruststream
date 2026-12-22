@@ -31,7 +31,7 @@ Host imports (`env` module):
 
 - All `plugins.json` entries require a 64-char `sha256` digest; installs are verified before writing to disk and require native user confirmation.
 - WASM guests run with `StoreLimits` (32 MiB memory cap), `epoch_interruption` + per-call deadline, and 8 MiB I/O bounds checks.
-- `host_http_*` enforces HTTPS-only by default, blocks loopback/private/link-local/metadata IPs after DNS resolution and across redirects, and enforces `permissions.allowedDomains` when declared.
+- `host_http_*` enforces HTTPS-only by default, blocks loopback/private/link-local/metadata IPs after DNS resolution and across redirects. `permissions.allowedDomains` is shown to the user at install time but is not enforced.
 
 ## 4. Write Your First Provider in 15 Minutes
 

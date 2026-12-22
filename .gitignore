@@ -225,6 +225,10 @@ fabric.properties
 
 !/gradle/wrapper/gradle-wrapper.jar
 
+# Local Claude tooling
+/.claude/
+/skills-lock.json
+
 # RustStream runtime data
 ruststream.db*
 /plugins/

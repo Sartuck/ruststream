@@ -10,6 +10,7 @@ pub const HOLD_SPEED_UP_RATE: f32 = 2.0;
 
 // Subtitles (§10)
 pub const SUBTITLE_DEFAULT_ELEVATION: i32 = 20;
+pub const SUBTITLE_CONTROLS_ELEVATION: i32 = 70; // clears the control bar
 
 // Overlays (§12)
 pub const SKIP_OP_SEEK_MS: i64 = 85_000;

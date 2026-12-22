@@ -14,14 +14,15 @@ pub enum LinkEvent {
 pub type LinkSink = tokio::sync::mpsc::Sender<LinkEvent>;
 
 /// Static metadata describing a `MainApi` provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderInfo {
     pub name: String,
     pub main_url: String,
     pub lang: String,
     pub supported_types: Vec<TvType>,
     pub has_main_page: bool,
+    pub main_pages: Vec<MainPageRequest>,
 }
 
 /// Request parameters passed to `MainApi::get_main_page`.

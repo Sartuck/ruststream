@@ -72,6 +72,8 @@ enum PluginCmd {
         wasm: PathBuf,
         #[arg(long)]
         query: Option<String>,
+        #[arg(long, default_value_t = false)]
+        full: bool,
     },
     /// Generate a plugins.json entry with SHA-256 hash for a .wasm file
     Pack {
@@ -148,19 +150,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nruststream-sdk = {{ path = \"../rust/crates/ruststream-sdk\" }}\nserde_json = \"1\"\n"
                 );
                 let lib_rs = format!(
-                    "use ruststream_sdk::*;\n\n#[derive(Default)]\npub struct MyProvider;\n\nimpl Provider for MyProvider {{\n    fn info(&self) -> ProviderInfo {{\n        ProviderInfo {{\n            name: \"{name}\".into(),\n            main_url: \"https://example.com\".into(),\n            lang: \"en\".into(),\n            supported_types: vec![\"Movie\".into()],\n            has_main_page: false,\n        }}\n    }}\n    fn get_main_page(&self, _page: u32, _req: MainPageRequest) -> Result<HomePageResponse, String> {{\n        Ok(HomePageResponse::default())\n    }}\n    fn search(&self, _query: &str, _page: u32) -> Result<Vec<SearchResponse>, String> {{\n        Ok(vec![])\n    }}\n    fn load(&self, url: &str) -> Result<LoadResponse, String> {{\n        Ok(LoadResponse {{ name: \"Title\".into(), url: url.into(), api_name: \"{name}\".into(), tv_type: \"Movie\".into(), ..Default::default() }})\n    }}\n    fn load_links(&self, data: &str) -> Result<Vec<ExtractorLink>, String> {{\n        Ok(vec![ExtractorLink {{ source: \"{name}\".into(), name: \"Direct\".into(), url: data.into(), quality: 720, ..Default::default() }}])\n    }}\n}}\n\nexport_provider!(MyProvider);\n"
+                    "use ruststream_sdk::*;\n\n#[derive(Default)]\npub struct MyProvider;\n\nimpl Provider for MyProvider {{\n    fn info(&self) -> ProviderInfo {{\n        ProviderInfo {{\n            name: \"{name}\".into(),\n            main_url: \"https://example.com\".into(),\n            lang: \"en\".into(),\n            supported_types: vec![\"Movie\".into()],\n            has_main_page: false,\n            ..Default::default()\n        }}\n    }}\n    fn get_main_page(&self, _page: u32, _req: MainPageRequest) -> Result<HomePageResponse, String> {{\n        Ok(HomePageResponse::default())\n    }}\n    fn search(&self, _query: &str, _page: u32) -> Result<Vec<SearchResponse>, String> {{\n        Ok(vec![])\n    }}\n    fn load(&self, url: &str) -> Result<LoadResponse, String> {{\n        Ok(LoadResponse {{ name: \"Title\".into(), url: url.into(), api_name: \"{name}\".into(), tv_type: \"Movie\".into(), ..Default::default() }})\n    }}\n    fn load_links(&self, data: &str) -> Result<Vec<ExtractorLink>, String> {{\n        Ok(vec![ExtractorLink {{ source: \"{name}\".into(), name: \"Direct\".into(), url: data.into(), quality: 720, ..Default::default() }}])\n    }}\n}}\n\nexport_provider!(MyProvider);\n"
                 );
                 std::fs::write(crate_dir.join("Cargo.toml"), cargo)?;
                 std::fs::write(crate_dir.join("src/lib.rs"), lib_rs)?;
                 serde_json::to_string_pretty(&serde_json::json!({ "created": crate_dir }))?
             }
-            PluginCmd::Test { wasm, query } => {
+            PluginCmd::Test { wasm, query, full } => {
                 let bytes = std::fs::read(&wasm)?;
                 let plugin = WasmPlugin::from_bytes(&bytes)?;
                 let info = plugin.info();
                 if let Some(q) = query {
                     let hits = plugin.search(&q, 1).await?;
-                    serde_json::to_string_pretty(&serde_json::json!({ "info": info, "search": hits }))?
+                    if full {
+                        let loaded = if let Some(first) = hits.first() {
+                            Some(plugin.load(&first.url).await?)
+                        } else {
+                            None
+                        };
+                        let links = if let Some(ref lr) = loaded {
+                            if let Some(ep) = lr.episodes.first() {
+                                plugin.load_links(&ep.data).await?
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "info": info,
+                            "search_count": hits.len(),
+                            "load_title": loaded.as_ref().map(|l| &l.name),
+                            "episode_count": loaded.as_ref().map(|l| l.episodes.len()).unwrap_or(0),
+                            "links": links,
+                        }))?
+                    } else {
+                        serde_json::to_string_pretty(&serde_json::json!({ "info": info, "search": hits }))?
+                    }
                 } else {
                     serde_json::to_string_pretty(&serde_json::json!({ "info": info }))?
                 }

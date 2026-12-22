@@ -26,6 +26,7 @@ impl MainApi for MockProvider {
             lang: "en".into(),
             supported_types: vec![TvType::Movie, TvType::TvSeries],
             has_main_page: true,
+            main_pages: Vec::new(),
         }
     }
 

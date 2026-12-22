@@ -13,6 +13,7 @@ pub const CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 pub const MAX_LINKS_PER_LOAD: usize = 200;
 pub const MAX_SUBS_PER_LOAD: usize = 200;
 const MAX_STRING_LEN: usize = 4096;
+const MAX_URL_LEN: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedLinks {
@@ -47,7 +48,9 @@ impl LinkCache {
         complete: bool,
     ) {
         let key = (provider.to_string(), data.to_string());
-        self.inner.write().await.insert(
+        let mut inner = self.inner.write().await;
+        inner.retain(|_, entry| entry.created_at.elapsed() <= CACHE_TTL);
+        inner.insert(
             key,
             CachedLinks {
                 links,
@@ -77,10 +80,10 @@ fn truncate_str(s: &mut String) {
 }
 
 pub fn push_unique_link(links: &mut Vec<ExtractorLink>, mut link: ExtractorLink) -> bool {
-    if links.len() >= MAX_LINKS_PER_LOAD || link.url.trim().is_empty() {
+    // A cut-off URL can never play, so drop oversized ones instead of truncating.
+    if links.len() >= MAX_LINKS_PER_LOAD || link.url.trim().is_empty() || link.url.len() > MAX_URL_LEN {
         return false;
     }
-    truncate_str(&mut link.url);
     truncate_str(&mut link.name);
     truncate_str(&mut link.source);
     truncate_str(&mut link.referer);
@@ -92,10 +95,9 @@ pub fn push_unique_link(links: &mut Vec<ExtractorLink>, mut link: ExtractorLink)
 }
 
 pub fn push_unique_subtitle(subs: &mut Vec<SubtitleFile>, mut sub: SubtitleFile) -> bool {
-    if subs.len() >= MAX_SUBS_PER_LOAD || sub.url.trim().is_empty() {
+    if subs.len() >= MAX_SUBS_PER_LOAD || sub.url.trim().is_empty() || sub.url.len() > MAX_URL_LEN {
         return false;
     }
-    truncate_str(&mut sub.url);
     truncate_str(&mut sub.lang);
     if subs.iter().any(|existing| existing.url == sub.url) {
         return false;
@@ -262,6 +264,7 @@ mod tests {
                 lang: "en".into(),
                 supported_types: vec![TvType::Movie],
                 has_main_page: false,
+                main_pages: Vec::new(),
             }
         }
         async fn get_main_page(&self, _: u32, _: &MainPageRequest) -> Result<HomePageResponse, RustStreamError> {

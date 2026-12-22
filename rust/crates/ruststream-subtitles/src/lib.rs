@@ -4,6 +4,7 @@ use ruststream_core::models::SubtitleFile;
 use ruststream_core::utils::to_ietf_lang_tag;
 use ruststream_http::client::HttpClient;
 use serde::Deserialize;
+use url::form_urlencoded;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitleCue {
@@ -22,12 +23,19 @@ pub fn parse_srt(input: &str) -> Result<Vec<SubtitleCue>, RustStreamError> {
         let time_line = if first.contains("-->") {
             first
         } else {
-            let Some(second) = lines.next() else { continue };
-            second
+            lines.next().unwrap_or(first)
         };
-        let (start_s, end_s) = time_line
-            .split_once("-->")
-            .ok_or_else(|| RustStreamError::Parse(format!("invalid SRT timestamp `{time_line}`")))?;
+        let Some((start_s, end_s)) = time_line.split_once("-->") else {
+            // No timestamp: this is the rest of a cue whose text contains a blank line.
+            if let Some(prev) = cues.last_mut() {
+                let prev: &mut SubtitleCue = prev;
+                prev.text.push('\n');
+                prev.text.push_str(&block.lines().map(str::trim).collect::<Vec<_>>().join("\n"));
+            }
+            continue;
+        };
+        // Some files put `X1:.. Y1:..` coordinates after the end time.
+        let end_s = end_s.split_whitespace().next().unwrap_or("");
         let text = lines.collect::<Vec<_>>().join("\n");
         cues.push(SubtitleCue {
             start_ms: parse_timestamp_ms(start_s)?,
@@ -128,7 +136,7 @@ pub fn parse_subdl_response(raw: &str) -> Result<Vec<SubtitleFile>, RustStreamEr
             } else {
                 format!("https://dl.subdl.com{}", s.url)
             };
-            let lang = to_ietf_lang_tag(&s.lang).unwrap_or("en").to_string();
+            let lang = to_ietf_lang_tag(&s.lang).map_or(s.lang, str::to_string);
             SubtitleFile {
                 lang,
                 url: full_url,
@@ -159,19 +167,27 @@ impl SubtitleProvider for SubdlClient {
     }
 
     async fn search(&self, q: &SubtitleSearchQuery) -> Result<Vec<SubtitleFile>, RustStreamError> {
-        let mut url = format!(
-            "https://api.subdl.com/api/v1/subtitles?api_key={}&film_name={}",
-            self.api_key, q.query
-        );
-        if let Some(imdb) = &q.imdb_id {
-            url.push_str(&format!("&imdb_id={imdb}"));
-        }
-        if let Some(lang) = &q.lang {
-            url.push_str(&format!("&languages={lang}"));
-        }
-        let body = self.http.get_text(&url, None).await?;
+        let body = self.http.get_text(&subdl_search_url(&self.api_key, q), None).await?;
         parse_subdl_response(&body)
     }
+}
+
+fn subdl_search_url(api_key: &str, q: &SubtitleSearchQuery) -> String {
+    let mut qs = form_urlencoded::Serializer::new(String::new());
+    qs.append_pair("api_key", api_key).append_pair("film_name", &q.query);
+    if let Some(imdb) = &q.imdb_id {
+        qs.append_pair("imdb_id", imdb);
+    }
+    if let Some(lang) = &q.lang {
+        qs.append_pair("languages", lang);
+    }
+    if let Some(season) = q.season {
+        qs.append_pair("season_number", &season.to_string());
+    }
+    if let Some(episode) = q.episode {
+        qs.append_pair("episode_number", &episode.to_string());
+    }
+    format!("https://api.subdl.com/api/v1/subtitles?{}", qs.finish())
 }
 
 #[cfg(test)]
@@ -190,6 +206,30 @@ mod tests {
         let vtt = srt_to_vtt(srt).unwrap();
         assert!(vtt.starts_with("WEBVTT"));
         assert!(vtt.contains("00:00:01.500 --> 00:00:04.000"));
+    }
+
+    #[test]
+    fn srt_keeps_blank_lines_in_text_and_ignores_coordinates() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000 X1:10 X2:20\nHello\n\n- there\n\n2\n00:00:03,000 --> 00:00:04,000\nBye\n";
+        let cues = parse_srt(srt).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].end_ms, 2000);
+        assert_eq!(cues[0].text, "Hello\n- there");
+        assert_eq!(cues[1].text, "Bye");
+    }
+
+    #[test]
+    fn subdl_search_url_encodes_title_and_keeps_episode() {
+        let url = subdl_search_url(
+            "k",
+            &SubtitleSearchQuery {
+                query: "Tom & Jerry #1".into(),
+                season: Some(2),
+                episode: Some(3),
+                ..Default::default()
+            },
+        );
+        assert!(url.ends_with("?api_key=k&film_name=Tom+%26+Jerry+%231&season_number=2&episode_number=3"));
     }
 
     #[test]

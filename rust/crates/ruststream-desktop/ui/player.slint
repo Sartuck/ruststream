@@ -11,6 +11,12 @@ export struct LinkItem {
     index: int,
 }
 
+export struct TrackItem {
+    id: int,
+    label: string,
+    selected: bool,
+}
+
 export global PlayerTheme {
     in-out property <color> white: #ffffff;
     in-out property <color> black-overlay: #00000066;
@@ -29,17 +35,63 @@ export global PlayerTheme {
     in-out property <color> buffered: #ffffff40;
 }
 
+export global PlayerFormat {
+    pure callback time(int) -> string; // milliseconds
+}
+
+// TouchArea plus what a custom control otherwise lacks: a name, Tab focus, Enter/Space and a focus ring.
+component Pressable inherits TouchArea {
+    in property <string> name;
+    in property <length> ring-radius: 4px;
+    in property <length> ring-offset: 3px;
+    in property <bool> checkable: false;
+    in property <bool> checked: false;
+
+    mouse-cursor: pointer;
+    accessible-role: button;
+    accessible-label: name;
+    accessible-enabled: self.enabled;
+    accessible-checkable: checkable;
+    accessible-checked: checked;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus : Rectangle {
+        x: -ring-offset;
+        y: -ring-offset;
+        width: parent.width + 2 * ring-offset;
+        height: parent.height + 2 * ring-offset;
+        border-radius: ring-radius + ring-offset;
+        border-width: 2px;
+        border-color: PlayerTheme.white;
+    }
+}
+
 component VideoButton inherits Rectangle {
+    in property <string> name: label;
+    in property <bool> checkable: false;
     in property <image> icon;
     in property <string> label;
-    in property <length> icon-size: 24px;
-    in property <length> btn-height: 45px;
+    in property <length> icon-size: 20px;
+    in property <length> btn-height: 40px;
     in property <bool> active: false;
+    in property <bool> btn-enabled: true;
     callback clicked();
 
     height: btn-height;
-    min-width: content.preferred-width + 20px;
-    border-radius: 3px;
+    min-width: content.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 4px;
     background: ta.pressed ? PlayerTheme.video-button-ripple
               : (active ? #ffffff1a : (ta.has-hover ? #ffffff14 : transparent));
     animate background { duration: 120ms; }
@@ -50,24 +102,183 @@ component VideoButton inherits Rectangle {
         spacing: 8px;
         alignment: center;
 
-        Image {
-            source: icon;
+        Rectangle {
             width: icon-size;
-            height: icon-size;
-            colorize: PlayerTheme.white;
-            vertical-alignment: center;
+            Image {
+                source: icon;
+                width: icon-size;
+                height: icon-size;
+                y: (parent.height - self.height) / 2;
+                colorize: PlayerTheme.white;
+            }
         }
         if label != "" : Text {
             text: label;
             color: PlayerTheme.white;
-            font-size: 14px;
-            font-weight: 400;
+            font-size: 13px;
+            font-weight: 500;
             vertical-alignment: center;
         }
     }
 
-    ta := TouchArea {
-        mouse-cursor: pointer;
+    ta := Pressable {
+        enabled: btn-enabled;
+        name: root.name;
+        ring-offset: 0px;
+        checkable: root.checkable;
+        checked: root.active;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SeekButton inherits Rectangle {
+    in property <image> icon;
+    in property <int> secs;
+    in property <string> name;
+    in property <bool> btn-enabled: true;
+    callback clicked();
+
+    width: 70px;
+    height: 70px;
+    border-radius: 35px;
+    background: ta.pressed ? PlayerTheme.video-ripple : (ta.has-hover ? PlayerTheme.video-button-ripple : transparent);
+    animate background { duration: 150ms; }
+
+    Image {
+        source: icon;
+        x: 10px;
+        y: 10px;
+        width: 50px;
+        height: 50px;
+        colorize: PlayerTheme.white;
+    }
+    Text {
+        text: secs;
+        color: PlayerTheme.white;
+        font-size: 19px;
+        font-weight: 700;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := Pressable {
+        enabled: btn-enabled;
+        name: root.name;
+        ring-radius: 35px;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DialogButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    callback clicked();
+
+    min-width: 96px;
+    height: 36px;
+    border-radius: 4px;
+    background: primary ? (ta.pressed ? #cccccc : (ta.has-hover ? #e6e6e6 : PlayerTheme.white))
+                        : (ta.pressed ? #ffffff33 : (ta.has-hover ? #ffffff24 : #ffffff14));
+    border-width: primary ? 0px : 1px;
+    border-color: #ffffff30;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        Text {
+            text: label;
+            color: primary ? #111111 : PlayerTheme.white;
+            font-size: 14px;
+            font-weight: primary ? 700 : 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    ta := Pressable {
+        name: label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RoundTextButton inherits Rectangle {
+    in property <string> label;
+    in property <string> name;
+    in property <length> size: 38px;
+    in property <length> text-size: 20px;
+    callback clicked();
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: ta.pressed ? PlayerTheme.video-ripple : (ta.has-hover ? #ffffff33 : #ffffff1a);
+    Text {
+        text: label;
+        color: PlayerTheme.white;
+        font-size: text-size;
+        font-weight: 700;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := Pressable {
+        name: root.name;
+        ring-radius: root.size / 2;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RadioChoiceRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    border-radius: 4px;
+    background: selected ? #ffffff1f : (ta.has-hover ? #ffffff12 : transparent);
+
+    Rectangle {
+            x: 12px;
+            y: (parent.height - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            border-width: 2px;
+            border-color: selected ? PlayerTheme.color-primary : #ffffff80;
+            background: transparent;
+
+            if selected : Rectangle {
+                x: 4px;
+                y: 4px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: PlayerTheme.color-primary;
+            }
+    }
+
+    HorizontalLayout {
+        padding-left: 38px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+
+        Rectangle { width: 0px; height: 24px; }
+        Text {
+            text: label;
+            color: PlayerTheme.white;
+            font-size: 13px;
+            font-weight: selected ? 600 : 400;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+
+    ta := Pressable {
+        name: label;
+        ring-offset: 0px;
+        checkable: true;
+        checked: selected;
         clicked => { root.clicked(); }
     }
 }
@@ -80,14 +291,21 @@ export component CloudStreamPlayer inherits Rectangle {
     in-out property <bool> show-scrim: false;
     in-out property <bool> speed-up-active: false;
     in-out property <bool> episode-panel-open: false;
-    in-out property <int> active-dialog: 0; // 0=none, 1=sources, 2=speed, 3=tracks
+    in-out property <int> active-dialog: 0; // 0=none, 1=sources, 2=speed, 3=tracks, 4=sub-delay
 
     in-out property <string> title: "";
+    in property <string> episode-title: "";
+    in property <int> duration-ms: 0;
+    in property <bool> fullscreen: false;
     in-out property <string> resolution-text: "";
+    in-out property <string> video-info-text: "";
     in-out property <string> meta-line: "";
     in-out property <string> overview: "";
     in-out property <string> position-text: "00:00";
     in-out property <string> duration-text: "00:00";
+    in-out property <string> remaining-duration-text: "-00:00";
+    in-out property <string> skip-chapter-label: "";
+    in-out property <int> sub-delay-ms: 0;
     in-out property <float> progress: 0.0; // 0..1
     in-out property <float> buffered-progress: 0.0; // 0..1
     in-out property <float> volume: 100.0; // 0..150
@@ -96,6 +314,9 @@ export component CloudStreamPlayer inherits Rectangle {
     in-out property <string> resize-text: "Fit";
     in-out property <bool> compressor-enabled: false;
     in-out property <int> seek-amount-secs: 10;
+    in-out property <bool> swipe-gestures-enabled: true;
+    in-out property <bool> double-tap-seek-enabled: true;
+    in-out property <float> speed-value: 1.0;
 
     in-out property <bool> show-volume-bar: false;
     in-out property <bool> show-brightness-bar: false;
@@ -103,6 +324,12 @@ export component CloudStreamPlayer inherits Rectangle {
 
     in-out property <[LinkItem]> links: [];
     in-out property <int> active-link-index: 0;
+    in-out property <[TrackItem]> subtitle-tracks: [];
+    in-out property <int> active-sub-id: -1;
+    in-out property <[TrackItem]> audio-tracks: [];
+    in-out property <int> active-audio-id: -1;
+    in-out property <[TrackItem]> video-tracks: [];
+    in-out property <int> active-video-id: -1;
     in-out property <[EpisodeItem]> episodes: [];
     in-out property <int> active-episode-index: -1;
     in-out property <bool> has-next-episode: false;
@@ -112,15 +339,21 @@ export component CloudStreamPlayer inherits Rectangle {
     callback seek-delta(int);
     callback seek-fraction(float);
     callback skip-op();
+    callback skip-chapter();
+    callback adjust-sub-delay(int);
     callback next-episode();
     callback select-episode(int);
-    callback select-link(int);
+    callback select-link(int, int); // link index, subtitle track id (-1 = off)
+    callback select-audio-track(int);
+    callback select-subtitle-track(int);
+    callback select-video-track(int);
     callback cycle-resize();
     callback set-speed(float);
-    callback cycle-audio();
-    callback cycle-subtitle();
     callback toggle-compressor();
     callback toggle-lock();
+    callback toggle-mute();
+    callback toggle-fullscreen();
+    callback busy-changed(bool);
     callback user-interaction();
     callback video-clicked();
     callback wheel-volume(int);
@@ -132,14 +365,45 @@ export component CloudStreamPlayer inherits Rectangle {
     callback swipe-seek-commit(int);
 
     property <bool> dragging-seek: false;
+    property <float> scrub: 0; // where the thumb is held; `progress` keeps following playback
+    property <float> shown-progress: Math.clamp(dragging-seek ? scrub : progress, 0.0, 1.0);
+    property <bool> chrome-active: controls-visible && !locked && active-dialog == 0 && !episode-panel-open;
+    // The controls must not hide while they are in use.
+    property <bool> busy: dragging-seek || top-ta.has-hover || bottom-ta.has-hover || active-dialog != 0 || episode-panel-open;
+    property <length> last-mouse-x: -1px;
+    property <length> last-mouse-y: -1px;
+    property <bool> show-remaining-time: false;
+    property <bool> resume-on-close: false; // the episode panel paused playback
     property <float> drag-start-x: 0;
     property <float> drag-start-y: 0;
     property <int> swipe-mode: 0; // 0=none, 1=vol, 2=bright, 3=seek
     property <float> swipe-start-vol: 100.0;
     property <float> swipe-start-bright: 1.0;
     property <int> pending-seek-secs: 0;
+    property <int> pending-link-index: 0;
+    property <int> pending-sub-id: -1;
+    property <int> pending-audio-id: -1;
+    property <int> pending-video-id: -1;
+    property <bool> sub-changed: false;
+    property <int> pending-sub-delay-ms: 0;
+    property <bool> audio-changed: false;
+    property <bool> video-changed: false;
+    property <float> drag-speed: -1; // speed under the pointer while dragging, else -1
+    property <float> shown-speed: drag-speed >= 0 ? drag-speed : speed-value;
 
     background: transparent;
+
+    init => { root.user-interaction(); }
+    changed playing => { root.user-interaction(); }
+    changed episode-panel-open => {
+        if !episode-panel-open && resume-on-close {
+            resume-on-close = false;
+            if !playing {
+                root.toggle-play();
+            }
+        }
+    }
+    changed busy => { root.busy-changed(busy); }
 
     // Software brightness dim over video
     if brightness < 0.99 : Rectangle {
@@ -207,17 +471,21 @@ export component CloudStreamPlayer inherits Rectangle {
         height: parent.height;
 
         clicked => {
-            if !locked && swipe-mode == 0 {
+            // A swipe or a held 2x press also ends in a click.
+            if swipe-mode == 0 && !speed-up-active {
                 root.video-clicked();
             }
         }
         double-clicked => {
             let rel-x = self.mouse-x / Math.max(1px, self.width);
-            if rel-x < 0.425 {
+            if locked {
+                return;
+            }
+            if double-tap-seek-enabled && rel-x < 0.425 {
                 root.seek-delta(-seek-amount-secs);
-            } else if rel-x > 0.575 {
+            } else if double-tap-seek-enabled && rel-x > 0.575 {
                 root.seek-delta(seek-amount-secs);
-            } else if !locked {
+            } else {
                 root.toggle-play();
             }
         }
@@ -238,10 +506,17 @@ export component CloudStreamPlayer inherits Rectangle {
                     root.swipe-seek-commit(pending-seek-secs);
                 }
                 swipe-mode = 0;
+            } else if ev.kind == PointerEventKind.move && !self.pressed {
+                // `moved` only fires while pressed. The threshold ignores moves the system synthesizes.
+                if Math.abs((self.mouse-x - last-mouse-x) / 1px) + Math.abs((self.mouse-y - last-mouse-y) / 1px) > 2 {
+                    last-mouse-x = self.mouse-x;
+                    last-mouse-y = self.mouse-y;
+                    root.user-interaction();
+                }
             }
         }
         moved => {
-            if self.pressed && !locked {
+            if self.pressed && !locked && swipe-gestures-enabled {
                 let dx = (self.mouse-x / 1px) - drag-start-x;
                 let dy = (self.mouse-y / 1px) - drag-start-y;
                 let h = Math.max(1.0, self.height / 1px);
@@ -282,14 +557,21 @@ export component CloudStreamPlayer inherits Rectangle {
     }
 
     // Layer 4: Top bar (§5)
-    Rectangle {
+    top-ta := TouchArea {
+        enabled: chrome-active;
         x: 0px;
         y: (controls-visible && !locked) ? 0px : -50px;
         width: parent.width;
-        height: 90px;
+        height: 110px;
         opacity: (controls-visible && !locked) ? 1.0 : 0.0;
         animate y { duration: 200ms; }
         animate opacity { duration: 200ms; }
+
+        Rectangle {
+            height: 180px;
+            y: 0px;
+            background: @linear-gradient(180deg, #000000b3 0%, #00000000 100%);
+        }
 
         // Back button (70x70, margin 5)
         Rectangle {
@@ -309,9 +591,11 @@ export component CloudStreamPlayer inherits Rectangle {
                 y: 20px;
                 colorize: PlayerTheme.white;
             }
-            back-ta := TouchArea {
-                enabled: controls-visible && !locked;
-                mouse-cursor: pointer;
+            back-ta := Pressable {
+                enabled: chrome-active;
+                name: "Close player";
+                ring-radius: 35px;
+                ring-offset: 0px;
                 clicked => { root.back-clicked(); }
             }
         }
@@ -329,6 +613,12 @@ export component CloudStreamPlayer inherits Rectangle {
                 font-size: 14px;
                 horizontal-alignment: center;
             }
+            if video-info-text != "" : Text {
+                text: video-info-text;
+                color: PlayerTheme.meta-line;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
             Text {
                 text: title;
                 color: PlayerTheme.white;
@@ -338,6 +628,13 @@ export component CloudStreamPlayer inherits Rectangle {
                 wrap: word-wrap;
                 overflow: elide;
                 max-height: 40px;
+            }
+            if episode-title != "" : Text {
+                text: episode-title;
+                color: PlayerTheme.white;
+                font-size: 13px;
+                horizontal-alignment: center;
+                overflow: elide;
             }
         }
     }
@@ -352,59 +649,27 @@ export component CloudStreamPlayer inherits Rectangle {
         animate opacity { duration: 100ms; }
 
         // Rewind (left 50%, centered at 25%)
-        Rectangle {
+        SeekButton {
             x: parent.width * 0.25 - 35px;
             y: 15px;
-            width: 70px;
-            height: 70px;
-
-            Rectangle {
-                x: 17.5px;
-                y: 17.5px;
-                width: 35px;
-                height: 35px;
-                border-radius: 17.5px;
-                background: rew-ta.pressed ? PlayerTheme.video-ripple : transparent;
-                animate background { duration: 150ms; }
-            }
-            Image {
-                source: @image-url("icons/netflix_skip_backward.svg");
-                x: 10px;
-                y: 10px;
-                width: 50px;
-                height: 50px;
-                colorize: PlayerTheme.white;
-            }
-            Text {
-                text: seek-amount-secs;
-                color: PlayerTheme.white;
-                font-size: 19px;
-                font-weight: 700;
-                x: 0px;
-                y: 0px;
-                width: 70px;
-                height: 70px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            rew-ta := TouchArea {
-                enabled: controls-visible && !locked;
-                mouse-cursor: pointer;
-                clicked => {
-                    root.user-interaction();
-                    root.seek-delta(-seek-amount-secs);
-                }
+            icon: @image-url("icons/netflix_skip_backward.svg");
+            secs: seek-amount-secs;
+            name: "Rewind " + seek-amount-secs + " seconds";
+            btn-enabled: chrome-active;
+            clicked => {
+                root.user-interaction();
+                root.seek-delta(-seek-amount-secs);
             }
         }
 
-        // Play / Pause (centered at 50%, 100x100 holder, 70x70 icon)
-        Rectangle {
+        // Play / Pause (centered at 50%, 100x100 holder, 70x70 icon; hidden when buffering)
+        if !buffering : Rectangle {
             x: parent.width * 0.5 - 50px;
             y: 0px;
             width: 100px;
             height: 100px;
             border-radius: 50px;
-            background: play-ta.pressed ? PlayerTheme.video-ripple : transparent;
+            background: play-ta.pressed ? PlayerTheme.video-ripple : (play-ta.has-hover ? PlayerTheme.video-button-ripple : transparent);
             animate background { duration: 150ms; }
 
             Image {
@@ -415,9 +680,10 @@ export component CloudStreamPlayer inherits Rectangle {
                 height: 70px;
                 colorize: PlayerTheme.white;
             }
-            play-ta := TouchArea {
-                enabled: controls-visible && !locked;
-                mouse-cursor: pointer;
+            play-ta := Pressable {
+                enabled: chrome-active;
+                name: playing ? "Pause" : "Play";
+                ring-radius: 50px;
                 clicked => {
                     root.user-interaction();
                     root.toggle-play();
@@ -426,62 +692,39 @@ export component CloudStreamPlayer inherits Rectangle {
         }
 
         // Fast-forward (right 50%, centered at 75%)
-        Rectangle {
+        SeekButton {
             x: parent.width * 0.75 - 35px;
             y: 15px;
-            width: 70px;
-            height: 70px;
-
-            Rectangle {
-                x: 17.5px;
-                y: 17.5px;
-                width: 35px;
-                height: 35px;
-                border-radius: 17.5px;
-                background: fwd-ta.pressed ? PlayerTheme.video-ripple : transparent;
-                animate background { duration: 150ms; }
-            }
-            Image {
-                source: @image-url("icons/netflix_skip_forward.svg");
-                x: 10px;
-                y: 10px;
-                width: 50px;
-                height: 50px;
-                colorize: PlayerTheme.white;
-            }
-            Text {
-                text: seek-amount-secs;
-                color: PlayerTheme.white;
-                font-size: 19px;
-                font-weight: 700;
-                x: 0px;
-                y: 0px;
-                width: 70px;
-                height: 70px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            fwd-ta := TouchArea {
-                enabled: controls-visible && !locked;
-                mouse-cursor: pointer;
-                clicked => {
-                    root.user-interaction();
-                    root.seek-delta(seek-amount-secs);
-                }
+            icon: @image-url("icons/netflix_skip_forward.svg");
+            secs: seek-amount-secs;
+            name: "Skip forward " + seek-amount-secs + " seconds";
+            btn-enabled: chrome-active;
+            clicked => {
+                root.user-interaction();
+                root.seek-delta(seek-amount-secs);
             }
         }
     }
 
-    // Buffering indicator (40x40 ring centered, §6)
+    // Buffering indicator (animated spinner centered, §6)
     if buffering : Rectangle {
-        x: (parent.width - 40px) / 2;
-        y: (parent.height - 40px) / 2;
-        width: 40px;
-        height: 40px;
-        border-radius: 20px;
-        border-width: 4px;
-        border-color: PlayerTheme.white;
-        background: #00000040;
+        x: (parent.width - 48px) / 2;
+        y: (parent.height - 48px) / 2;
+        width: 48px;
+        height: 48px;
+        border-radius: 24px;
+        border-width: 3px;
+        border-color: #ffffff30;
+
+        Rectangle {
+            property <angle> spin: Math.mod(animation-tick() / 1s * 360deg, 360deg);
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: PlayerTheme.white;
+            x: 19px + 22px * Math.cos(spin);
+            y: 19px + 22px * Math.sin(spin);
+        }
     }
 
     // Horizontal seek indicator (+N / -N, §9)
@@ -504,7 +747,7 @@ export component CloudStreamPlayer inherits Rectangle {
         height: 220px;
 
         Image {
-            source: @image-url("icons/ic_baseline_volume_up_24.svg");
+            source: volume > 0 ? @image-url("icons/ic_baseline_volume_up_24.svg") : @image-url("icons/ic_baseline_volume_off_24.svg");
             x: 0px;
             y: 0px;
             width: 24px;
@@ -573,29 +816,46 @@ export component CloudStreamPlayer inherits Rectangle {
         }
     }
 
-    // Layer 4: Bottom area (§7)
-    bottom-bar := VerticalLayout {
+    // Bottom gradient scrim
+    Rectangle {
         x: 0px;
-        y: (controls-visible && !locked) ? (parent.height - self.preferred-height - 10px) : (parent.height + 50px);
+        y: parent.height - 130px;
         width: parent.width;
-        spacing: 4px;
+        height: 130px;
+        opacity: (controls-visible && !locked) ? 1.0 : 0.0;
+        background: @linear-gradient(0deg, #000000cc 0%, #00000000 100%);
+        animate opacity { duration: 200ms; }
+    }
+
+    // Layer 4: Bottom area (§7)
+    bottom-ta := TouchArea {
+        enabled: chrome-active;
+        x: 0px;
+        y: (controls-visible && !locked) ? (parent.height - self.height) : (parent.height + 50px);
+        width: parent.width;
+        height: bottom-bar.preferred-height;
         opacity: (controls-visible && !locked) ? 1.0 : 0.0;
         animate y { duration: 200ms; }
         animate opacity { duration: 200ms; }
 
+        bottom-bar := VerticalLayout {
+        padding-bottom: 10px;
+        spacing: 4px;
+
         // 7a. Progress row (height 30)
         HorizontalLayout {
             height: 30px;
+            padding-left: 20px;
+            padding-right: 20px;
             spacing: 12px;
 
             Text {
-                text: position-text;
+                text: dragging-seek ? PlayerFormat.time(scrub * duration-ms) : position-text;
                 color: PlayerTheme.white;
                 font-size: 14px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 min-width: 52px;
-                // marginStart 20 via container padding
             }
 
             // Custom ExoPlayer-style TimeBar
@@ -606,72 +866,128 @@ export component CloudStreamPlayer inherits Rectangle {
                 // Track background
                 Rectangle {
                     x: 0px;
-                    y: 14px;
+                    y: (dragging-seek || seek-ta.has-hover) ? 13px : 13.5px;
                     width: parent.width;
-                    height: 2px;
+                    height: (dragging-seek || seek-ta.has-hover) ? 4px : 3px;
+                    border-radius: 2px;
                     background: PlayerTheme.video-progress;
                 }
                 // Buffered track
                 Rectangle {
                     x: 0px;
-                    y: 14px;
+                    y: (dragging-seek || seek-ta.has-hover) ? 13px : 13.5px;
                     width: parent.width * Math.clamp(buffered-progress, 0.0, 1.0);
-                    height: 2px;
+                    height: (dragging-seek || seek-ta.has-hover) ? 4px : 3px;
+                    border-radius: 2px;
                     background: PlayerTheme.buffered;
                 }
                 // Played track
                 Rectangle {
                     x: 0px;
-                    y: 14px;
-                    width: parent.width * Math.clamp(progress, 0.0, 1.0);
-                    height: 2px;
+                    y: (dragging-seek || seek-ta.has-hover) ? 13px : 13.5px;
+                    width: parent.width * shown-progress;
+                    height: (dragging-seek || seek-ta.has-hover) ? 4px : 3px;
+                    border-radius: 2px;
                     background: PlayerTheme.color-primary;
                 }
-                // Scrubber thumb (24px -> 26px dragging)
+                // Scrubber thumb (14px -> 18px dragging/hover)
                 Rectangle {
-                    property <length> sz: dragging-seek ? 26px : 24px;
+                    property <length> sz: (dragging-seek || seek-ta.has-hover) ? 18px : 14px;
                     width: sz;
                     height: sz;
                     border-radius: sz / 2;
-                    x: Math.clamp(parent.width * Math.clamp(progress, 0.0, 1.0) - sz / 2, 0px, parent.width - sz);
+                    x: Math.clamp(parent.width * shown-progress - sz / 2, 0px, parent.width - sz);
                     y: (30px - sz) / 2;
                     background: PlayerTheme.color-primary;
+                    border-width: 2px;
+                    border-color: PlayerTheme.white;
                 }
 
                 seek-ta := TouchArea {
-                    enabled: controls-visible && !locked;
+                    property <float> fraction: Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
+                    enabled: chrome-active && duration-ms > 0;
                     mouse-cursor: pointer;
+                    accessible-role: slider;
+                    accessible-label: "Seek";
+                    accessible-value: position-text + " / " + duration-text;
+                    accessible-action-increment => { root.seek-delta(seek-amount-secs); }
+                    accessible-action-decrement => { root.seek-delta(-seek-amount-secs); }
                     pointer-event(ev) => {
                         if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                            scrub = self.fraction;
                             dragging-seek = true;
-                            root.user-interaction();
-                            let f = Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
-                            progress = f;
-                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
-                            if dragging-seek {
-                                dragging-seek = false;
-                                let f = Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
-                                root.seek-fraction(f);
-                            }
+                        } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up && dragging-seek {
+                            root.seek-fraction(scrub);
+                            dragging-seek = false;
+                        } else if ev.kind == PointerEventKind.cancel {
+                            dragging-seek = false;
                         }
                     }
                     moved => {
                         if dragging-seek {
-                            let f = Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0);
-                            progress = f;
+                            scrub = self.fraction;
                         }
+                    }
+                }
+
+                // Time under the pointer
+                if seek-ta.has-hover || dragging-seek : Rectangle {
+                    width: 72px;
+                    height: 26px;
+                    x: Math.clamp(parent.width * (dragging-seek ? scrub : seek-ta.fraction) - self.width / 2, 0px, parent.width - self.width);
+                    y: -28px;
+                    border-radius: 4px;
+                    background: #111111e6;
+                    Text {
+                        text: PlayerFormat.time((dragging-seek ? scrub : seek-ta.fraction) * duration-ms);
+                        color: PlayerTheme.white;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }
 
-            Text {
-                text: duration-text;
-                color: PlayerTheme.white;
-                font-size: 14px;
-                vertical-alignment: center;
-                min-width: 52px;
+            Rectangle {
+                min-width: 58px;
+                horizontal-stretch: 0;
+                height: 30px;
+                Text {
+                    text: show-remaining-time ? remaining-duration-text : duration-text;
+                    color: PlayerTheme.white;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    horizontal-alignment: left;
+                    width: parent.width;
+                    height: parent.height;
+                }
+                Pressable {
+                    enabled: chrome-active;
+                    name: show-remaining-time ? "Show total time" : "Show time remaining";
+                    clicked => {
+                        root.user-interaction();
+                        show-remaining-time = !show-remaining-time;
+                    }
+                }
             }
-            Rectangle { width: 8px; } // marginEnd 20 total
+            VideoButton {
+                icon: volume > 0 ? @image-url("icons/ic_baseline_volume_up_24.svg") : @image-url("icons/ic_baseline_volume_off_24.svg");
+                name: volume > 0 ? "Mute" : "Unmute";
+                btn-height: 30px;
+                btn-enabled: chrome-active;
+                clicked => { root.user-interaction(); root.toggle-mute(); }
+            }
+            VideoButton {
+                icon: fullscreen ? @image-url("icons/ic_baseline_fullscreen_exit_24.svg") : @image-url("icons/ic_baseline_fullscreen_24.svg");
+                icon-size: 24px;
+                name: fullscreen ? "Exit full screen" : "Full screen";
+                btn-height: 30px;
+                btn-enabled: chrome-active;
+                clicked => { root.user-interaction(); root.toggle-fullscreen(); }
+            }
         }
 
         // 7b. Button row
@@ -681,18 +997,22 @@ export component CloudStreamPlayer inherits Rectangle {
 
             VideoButton {
                 icon: @image-url("icons/video_locked.svg");
-                icon-size: 30px;
                 label: "Lock";
+                btn-enabled: chrome-active;
                 clicked => { root.toggle-lock(); }
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_aspect_ratio_24.svg");
                 label: resize-text;
+                name: "Resize: " + resize-text;
+                btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.cycle-resize(); }
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_speed_24.svg");
                 label: speed-text;
+                name: "Playback speed: " + speed-text;
+                btn-enabled: chrome-active;
                 clicked => {
                     root.user-interaction();
                     active-dialog = active-dialog == 2 ? 0 : 2;
@@ -701,56 +1021,87 @@ export component CloudStreamPlayer inherits Rectangle {
             VideoButton {
                 icon: @image-url("icons/ic_baseline_playlist_play_24.svg");
                 label: "Source";
-                btn-height: 40px;
+                btn-enabled: chrome-active;
                 clicked => {
                     root.user-interaction();
-                    active-dialog = active-dialog == 1 ? 0 : 1;
+                    if active-dialog == 1 {
+                        active-dialog = 0;
+                    } else {
+                        pending-link-index = active-link-index;
+                        pending-sub-id = active-sub-id;
+                        sub-changed = false;
+                        active-dialog = 1;
+                    }
                 }
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_equalizer_24.svg");
                 label: "Tracks";
-                btn-height: 40px;
+                btn-enabled: chrome-active;
                 clicked => {
                     root.user-interaction();
-                    active-dialog = active-dialog == 3 ? 0 : 3;
+                    if active-dialog == 3 {
+                        active-dialog = 0;
+                    } else {
+                        pending-video-id = active-video-id;
+                        pending-audio-id = active-audio-id;
+                        video-changed = false;
+                        audio-changed = false;
+                        active-dialog = 3;
+                    }
+                }
+            }
+            if active-sub-id >= 0 : VideoButton {
+                icon: @image-url("icons/ic_baseline_subtitles_24.svg");
+                label: "Sub Delay";
+                btn-enabled: chrome-active;
+                clicked => {
+                    root.user-interaction();
+                    if active-dialog == 4 {
+                        active-dialog = 0;
+                    } else {
+                        pending-sub-delay-ms = sub-delay-ms;
+                        active-dialog = 4;
+                    }
                 }
             }
             VideoButton {
                 icon: @image-url("icons/ic_compressor_24.svg");
                 label: "Compressor";
-                btn-height: 40px;
+                btn-enabled: chrome-active;
+                checkable: true;
                 active: compressor-enabled;
                 clicked => { root.user-interaction(); root.toggle-compressor(); }
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_fast_forward_24.svg");
                 label: "Skip OP";
+                btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.skip-op(); }
             }
             if has-next-episode : VideoButton {
                 icon: @image-url("icons/ic_baseline_skip_next_24.svg");
                 label: "Next episode";
+                btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.next-episode(); }
             }
+        }
         }
     }
 
     // Locked-mode unlock button (§8: hides everything except lock button)
     if locked && controls-visible : Rectangle {
-        x: 20px;
-        y: parent.height - 55px;
-        width: 110px;
-        height: 45px;
-        border-radius: 3px;
-        background: PlayerTheme.skip-op-transparent;
+        x: 24px;
+        y: parent.height - 60px;
+        width: unlock-btn.preferred-width;
+        height: 40px;
+        border-radius: 6px;
+        background: #121212b3;
         border-width: 1px;
-        border-color: #ffffff40;
+        border-color: #ffffff4d;
 
-        VideoButton {
-            width: parent.width;
+        unlock-btn := VideoButton {
             icon: @image-url("icons/video_locked.svg");
-            icon-size: 30px;
             label: "Unlock";
             clicked => { root.toggle-lock(); }
         }
@@ -777,35 +1128,31 @@ export component CloudStreamPlayer inherits Rectangle {
         }
     }
 
-    // Layer 6: Skip Opening / Next Episode button (150x40, top-right, §12)
-    if !locked && controls-visible : Rectangle {
-        property <bool> is-next: has-next-episode && progress >= 0.5;
-        x: parent.width - 250px;
+    // Layer 6: Skip Chapter / Opening button (ONLY visible when plugin or media chapter provides an opening/intro/ending timestamp)
+    if !locked && skip-chapter-label != "" : Rectangle {
+        x: parent.width - 190px;
         y: 60px;
         width: 150px;
         height: 40px;
         border-radius: 4px;
-        background: skip-ta.pressed ? PlayerTheme.video-button-ripple : PlayerTheme.skip-op-transparent;
+        background: skip-ta.pressed ? PlayerTheme.video-button-ripple : (skip-ta.has-hover ? #12121299 : PlayerTheme.skip-op-transparent);
         border-width: 1px;
         border-color: PlayerTheme.white;
 
         Text {
-            text: is-next ? "Next episode" : "Skip Opening";
+            text: skip-chapter-label;
             color: PlayerTheme.white;
             font-size: 13px;
             font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        skip-ta := TouchArea {
-            mouse-cursor: pointer;
+        skip-ta := Pressable {
+            enabled: active-dialog == 0 && !episode-panel-open;
+            name: skip-chapter-label;
             clicked => {
                 root.user-interaction();
-                if is-next {
-                    root.next-episode();
-                } else {
-                    root.skip-op();
-                }
+                root.skip-chapter();
             }
         }
     }
@@ -817,7 +1164,7 @@ export component CloudStreamPlayer inherits Rectangle {
         width: 44px;
         height: 44px;
         border-radius: 22px;
-        background: ep-tab-ta.pressed ? PlayerTheme.video-ripple : PlayerTheme.skip-op-transparent;
+        background: ep-tab-ta.pressed ? PlayerTheme.video-ripple : (ep-tab-ta.has-hover ? #12121299 : PlayerTheme.skip-op-transparent);
         animate x { duration: 200ms; }
 
         Image {
@@ -828,9 +1175,12 @@ export component CloudStreamPlayer inherits Rectangle {
             y: 13px;
             colorize: PlayerTheme.white;
         }
-        ep-tab-ta := TouchArea {
-            mouse-cursor: pointer;
+        ep-tab-ta := Pressable {
+            enabled: chrome-active;
+            name: "Episodes";
+            ring-radius: 22px;
             clicked => {
+                resume-on-close = playing;
                 episode-panel-open = true;
                 if playing {
                     root.toggle-play();
@@ -839,13 +1189,23 @@ export component CloudStreamPlayer inherits Rectangle {
         }
     }
 
-    // Layer 6: Episode panel (350px wide, right-aligned, #111111, §12)
+    // Layer 6: Episode panel backdrop + drawer (350px wide, right-aligned, #111111, §12)
+    if episode-panel-open : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #00000066;
+
+        TouchArea {
+            clicked => { episode-panel-open = false; }
+        }
+    }
     if episode-panel-open : Rectangle {
         x: parent.width - 350px;
         y: 0px;
         width: 350px;
         height: parent.height;
         background: PlayerTheme.primary-black-bg;
+        TouchArea {} // absorb clicks inside panel
 
         VerticalLayout {
             padding: 5px;
@@ -864,6 +1224,7 @@ export component CloudStreamPlayer inherits Rectangle {
                 VideoButton {
                     icon: @image-url("icons/ic_baseline_arrow_back_24.svg");
                     label: "Close";
+                    name: "Close episodes";
                     btn-height: 32px;
                     clicked => { episode-panel-open = false; }
                 }
@@ -871,35 +1232,45 @@ export component CloudStreamPlayer inherits Rectangle {
 
             ScrollView {
                 vertical-stretch: 1;
+                // Open at the episode that is playing.
+                content-y: Math.min(0px, Math.max(self.visible-height - self.content-height, -self.content-height * Math.max(0, active-episode-index - 1) / Math.max(1, episodes.length)));
                 VerticalLayout {
+                    alignment: start;
                     spacing: 4px;
                     for ep[idx] in episodes : Rectangle {
-                        height: 52px;
                         border-radius: 4px;
                         background: idx == active-episode-index ? #3d50fa40 : (ep-row-ta.has-hover ? #ffffff14 : transparent);
                         HorizontalLayout {
                             padding-left: 12px;
                             padding-right: 12px;
+                            Rectangle { width: 0px; height: 52px; }
                             VerticalLayout {
+                                padding-top: 8px;
+                                padding-bottom: 8px;
                                 alignment: center;
                                 Text {
                                     text: ep.name;
                                     color: PlayerTheme.white;
                                     font-size: 13px;
                                     font-weight: 600;
-                                    overflow: elide;
+                                    wrap: word-wrap;
                                 }
-                                if ep.subtitle != "" : Text {
-                                    text: ep.subtitle;
+                                if ep.subtitle != "" || idx == active-episode-index : Text {
+                                    text: idx != active-episode-index ? ep.subtitle
+                                        : (ep.subtitle != "" ? ep.subtitle + " • Now playing" : "Now playing");
                                     color: PlayerTheme.meta-line;
                                     font-size: 11px;
                                     overflow: elide;
                                 }
                             }
                         }
-                        ep-row-ta := TouchArea {
-                            mouse-cursor: pointer;
+                        ep-row-ta := Pressable {
+                            name: ep.name;
+                            ring-offset: 0px;
+                            checkable: true;
+                            checked: idx == active-episode-index;
                             clicked => {
+                                resume-on-close = false;
                                 episode-panel-open = false;
                                 root.select-episode(idx);
                             }
@@ -910,101 +1281,226 @@ export component CloudStreamPlayer inherits Rectangle {
         }
     }
 
-    // Layer 6: Floating dialogs (§12: Sources=1, Speed=2, Tracks=3)
+    // Layer 6: CloudStream-style dialogs (1=Sources & Subtitles, 2=Speed, 3=Video & Audio Tracks)
     if active-dialog != 0 : Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #00000080;
+        background: #000000b3;
 
         TouchArea {
             clicked => { active-dialog = 0; }
         }
 
         Rectangle {
-            width: 340px;
-            height: 280px;
+            width: active-dialog == 2 ? 500px : (active-dialog == 4 ? 460px : Math.min(820px, parent.width - 48px));
+            height: active-dialog == 2 ? 220px : (active-dialog == 4 ? 260px : Math.min(480px, parent.height - 48px));
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 8px;
             background: PlayerTheme.primary-black-bg;
             border-width: 1px;
-            border-color: #ffffff30;
+            border-color: #ffffff24;
 
             TouchArea {} // absorb clicks inside card
 
             VerticalLayout {
                 padding: 16px;
-                spacing: 10px;
+                spacing: 12px;
 
-                HorizontalLayout {
+                if active-dialog == 2 || active-dialog == 4 : HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: active-dialog == 1 ? "Sources" : (active-dialog == 2 ? "Playback Speed" : "Tracks");
+                        text: active-dialog == 2 ? "Playback Speed" : "Subtitle Offset";
                         color: PlayerTheme.white;
-                        font-size: 16px;
+                        font-size: 18px;
                         font-weight: 700;
                     }
-                    Rectangle {
-                        width: 28px;
-                        height: 28px;
-                        border-radius: 14px;
-                        background: #ffffff1a;
-                        Text { text: "✕"; color: PlayerTheme.white; horizontal-alignment: center; vertical-alignment: center; }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { active-dialog = 0; }
-                        }
+                    RoundTextButton {
+                        label: "×";
+                        name: "Close dialog";
+                        size: 28px;
+                        text-size: 18px;
+                        clicked => { active-dialog = 0; }
                     }
                 }
 
-                if active-dialog == 1 : ScrollView {
+                // CloudStream player_select_source_and_subs.xml: Sources (left) + Subtitles (right)
+                if active-dialog == 1 : HorizontalLayout {
                     vertical-stretch: 1;
+                    spacing: 16px;
+
+                    // Left: Pick a source
                     VerticalLayout {
-                        spacing: 6px;
-                        for lk in links : Rectangle {
-                            height: 36px;
-                            border-radius: 4px;
-                            background: lk.index == active-link-index ? PlayerTheme.color-primary : #ffffff14;
-                            Text {
-                                x: 12px;
-                                text: lk.label;
-                                color: PlayerTheme.white;
-                                font-size: 13px;
-                                vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Pick a source";
+                            color: PlayerTheme.white;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                for lk in links : RadioChoiceRow {
+                                    label: lk.label;
+                                    selected: lk.index == pending-link-index;
+                                    clicked => { pending-link-index = lk.index; }
+                                }
+                                if links.length == 0 : Text {
+                                    text: "No sources available";
+                                    color: PlayerTheme.meta-line;
+                                    font-size: 13px;
+                                }
                             }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    active-dialog = 0;
-                                    root.select-link(lk.index);
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        background: #ffffff1a;
+                    }
+
+                    // Right: Pick a subtitle
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Pick a subtitle";
+                            color: PlayerTheme.white;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                for st in subtitle-tracks : RadioChoiceRow {
+                                    label: st.label;
+                                    selected: st.id == pending-sub-id;
+                                    clicked => {
+                                        pending-sub-id = st.id;
+                                        sub-changed = true;
+                                    }
+                                }
+                                if subtitle-tracks.length == 0 : Text {
+                                    text: "No subtitles available";
+                                    color: PlayerTheme.meta-line;
+                                    font-size: 13px;
                                 }
                             }
                         }
                     }
                 }
 
+                // CloudStream speed_dialog.xml: readout + (- / slider / +) + preset buttons
                 if active-dialog == 2 : VerticalLayout {
-                    spacing: 8px;
-                    for row in [
-                        [0.25, 0.5, 0.75, 1.0],
-                        [1.25, 1.5, 1.75, 2.0],
-                    ] : HorizontalLayout {
-                        spacing: 8px;
-                        for sp in row : Rectangle {
+                    vertical-stretch: 1;
+                    alignment: center;
+                    spacing: 16px;
+
+                    Text {
+                        text: drag-speed >= 0 ? drag-speed + "x" : speed-text;
+                        color: PlayerTheme.white;
+                        font-size: 22px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        RoundTextButton {
+                            label: "−";
+                            name: "Slower";
+                            clicked => { root.set-speed(Math.clamp(Math.round((speed-value - 0.05) * 20.0) / 20.0, 0.1, 2.0)); }
+                        }
+
+                        Rectangle {
                             horizontal-stretch: 1;
-                            height: 40px;
+                            height: 38px;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 17px;
+                                width: parent.width;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: #ffffff30;
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: 17px;
+                                width: parent.width * Math.clamp((shown-speed - 0.1) / 1.9, 0.0, 1.0);
+                                height: 4px;
+                                border-radius: 2px;
+                                background: PlayerTheme.white;
+                            }
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 8px;
+                                background: PlayerTheme.white;
+                                x: Math.clamp(parent.width * Math.clamp((shown-speed - 0.1) / 1.9, 0.0, 1.0) - 8px, 0px, parent.width - 16px);
+                                y: 11px;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                // Only the release sets the speed; one command per pixel could arrive out of order.
+                                function speed-at-pointer() -> float {
+                                    return Math.clamp(Math.round((0.1 + Math.clamp(self.mouse-x / Math.max(1px, self.width), 0.0, 1.0) * 1.9) * 20.0) / 20.0, 0.1, 2.0);
+                                }
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.cancel {
+                                        drag-speed = -1;
+                                    } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                                        drag-speed = self.speed-at-pointer();
+                                    } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up {
+                                        root.set-speed(self.speed-at-pointer());
+                                        drag-speed = -1;
+                                    }
+                                }
+                                moved => {
+                                    if self.pressed {
+                                        drag-speed = self.speed-at-pointer();
+                                    }
+                                }
+                            }
+                        }
+
+                        RoundTextButton {
+                            label: "+";
+                            name: "Faster";
+                            clicked => { root.set-speed(Math.clamp(Math.round((speed-value + 0.05) * 20.0) / 20.0, 0.1, 2.0)); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for sp in [0.25, 1.0, 1.25, 1.5, 2.0] : Rectangle {
+                            horizontal-stretch: 1;
+                            height: 38px;
                             border-radius: 4px;
-                            background: #ffffff1a;
+                            background: Math.abs(speed-value - sp) < 0.03 ? PlayerTheme.color-primary : #ffffff1a;
                             Text {
                                 text: sp + "x";
                                 color: PlayerTheme.white;
-                                font-size: 14px;
+                                font-size: 13px;
                                 font-weight: 600;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
-                            TouchArea {
-                                mouse-cursor: pointer;
+                            Pressable {
+                                name: sp + "x speed";
+                                checkable: true;
+                                checked: Math.abs(speed-value - sp) < 0.03;
                                 clicked => {
                                     active-dialog = 0;
                                     root.set-speed(sp);
@@ -1014,17 +1510,205 @@ export component CloudStreamPlayer inherits Rectangle {
                     }
                 }
 
-                if active-dialog == 3 : VerticalLayout {
-                    spacing: 10px;
-                    VideoButton {
-                        icon: @image-url("icons/ic_baseline_equalizer_24.svg");
-                        label: "Cycle Audio Track";
-                        clicked => { root.cycle-audio(); }
+                // CloudStream player_select_tracks.xml: Video Tracks (left) + Audio Tracks (right)
+                if active-dialog == 3 : HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 16px;
+
+                    // Left: Video tracks
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Video Tracks";
+                            color: PlayerTheme.white;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                for vt in video-tracks : RadioChoiceRow {
+                                    label: vt.label;
+                                    selected: vt.id == pending-video-id;
+                                    clicked => {
+                                        pending-video-id = vt.id;
+                                        video-changed = true;
+                                    }
+                                }
+                                if video-tracks.length == 0 : Text {
+                                    text: "No video tracks";
+                                    color: PlayerTheme.meta-line;
+                                    font-size: 13px;
+                                }
+                            }
+                        }
                     }
-                    VideoButton {
-                        icon: @image-url("icons/ic_baseline_subtitles_24.svg");
-                        label: "Cycle Subtitle Track";
-                        clicked => { root.cycle-subtitle(); }
+
+                    Rectangle {
+                        width: 1px;
+                        background: #ffffff1a;
+                    }
+
+                    // Right: Audio tracks
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Audio Tracks";
+                            color: PlayerTheme.white;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                for at in audio-tracks : RadioChoiceRow {
+                                    label: at.label;
+                                    selected: at.id == pending-audio-id;
+                                    clicked => {
+                                        pending-audio-id = at.id;
+                                        audio-changed = true;
+                                    }
+                                }
+                                if audio-tracks.length == 0 : Text {
+                                    text: "No audio tracks";
+                                    color: PlayerTheme.meta-line;
+                                    font-size: 13px;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // CloudStream subtitle_offset.xml: hint + (<<, -, value, +, >>) + (Apply, Reset, Cancel)
+                if active-dialog == 4 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+
+                    Text {
+                        text: pending-sub-delay-ms == 0 ? "No subtitle offset" : ("Subtitle offset: " + (pending-sub-delay-ms > 0 ? "+" : "") + pending-sub-delay-ms + " ms");
+                        color: PlayerTheme.meta-line;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 10px;
+
+                        for step in [
+                            { label: "«", delta: -500 },
+                            { label: "−", delta: -100 },
+                        ] : RoundTextButton {
+                            label: step.label;
+                            name: "Subtitles " + Math.abs(step.delta) + " ms earlier";
+                            size: 44px;
+                            text-size: 18px;
+                            clicked => { pending-sub-delay-ms += step.delta; }
+                        }
+
+                        Rectangle {
+                            width: 120px;
+                            height: 44px;
+                            border-radius: 6px;
+                            background: #ffffff12;
+                            border-width: 1px;
+                            border-color: #ffffff30;
+                            Text {
+                                text: (pending-sub-delay-ms > 0 ? "+" : "") + pending-sub-delay-ms + " ms";
+                                color: PlayerTheme.white;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        for step in [
+                            { label: "+", delta: 100 },
+                            { label: "»", delta: 500 },
+                        ] : RoundTextButton {
+                            label: step.label;
+                            name: "Subtitles " + Math.abs(step.delta) + " ms later";
+                            size: 44px;
+                            text-size: 18px;
+                            clicked => { pending-sub-delay-ms += step.delta; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+
+                        DialogButton {
+                            label: "Apply";
+                            primary: true;
+                            clicked => {
+                                let delta = pending-sub-delay-ms - sub-delay-ms;
+                                active-dialog = 0;
+                                if delta != 0 {
+                                    root.adjust-sub-delay(delta);
+                                }
+                            }
+                        }
+
+                        DialogButton {
+                            label: "Reset";
+                            clicked => {
+                                pending-sub-delay-ms = 0;
+                                active-dialog = 0;
+                                root.adjust-sub-delay(0);
+                            }
+                        }
+
+                        DialogButton {
+                            label: "Cancel";
+                            clicked => { active-dialog = 0; }
+                        }
+                    }
+                }
+
+                // Apply / Cancel footer for CloudStream Sources+Subs & Tracks dialogs
+                if active-dialog == 1 || active-dialog == 3 : HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+
+                    DialogButton {
+                        label: "Apply";
+                        primary: true;
+                        clicked => {
+                            let dlg = active-dialog;
+                            active-dialog = 0;
+                            if dlg == 1 {
+                                if pending-link-index != active-link-index {
+                                    root.select-link(pending-link-index, pending-sub-id);
+                                } else if sub-changed {
+                                    root.select-subtitle-track(pending-sub-id);
+                                }
+                            } else if dlg == 3 {
+                                if video-changed && pending-video-id >= 0 {
+                                    root.select-video-track(pending-video-id);
+                                }
+                                if audio-changed && pending-audio-id >= 0 {
+                                    root.select-audio-track(pending-audio-id);
+                                }
+                            }
+                        }
+                    }
+
+                    DialogButton {
+                        label: "Cancel";
+                        clicked => { active-dialog = 0; }
                     }
                 }
             }

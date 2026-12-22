@@ -55,6 +55,7 @@ impl MainApi for SampleCatalog {
             lang: "en".into(),
             supported_types: vec![TvType::Movie],
             has_main_page: true,
+            main_pages: Vec::new(),
         }
     }
 

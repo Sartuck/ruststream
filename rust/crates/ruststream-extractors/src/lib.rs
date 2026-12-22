@@ -43,6 +43,7 @@ pub fn unpack_js(input: &str) -> Result<String, RustStreamError> {
     let radix: u32 = parts
         .next()
         .and_then(|s| s.trim().parse().ok())
+        .filter(|r| (2..=62).contains(r))
         .ok_or_else(|| RustStreamError::Parse("invalid packed radix".into()))?;
     let _count: usize = parts
         .next()
@@ -67,14 +68,29 @@ pub fn unpack_js(input: &str) -> Result<String, RustStreamError> {
         }
     }
     flush_token(&mut out, &mut token, radix, &symtab);
-    Ok(out)
+    Ok(out.replace("\\'", "'"))
+}
+
+/// Decode a packer token: digits are `0-9a-zA-Z`, so lower and upper case differ above base 36.
+fn decode_token(token: &str, radix: u32) -> Option<usize> {
+    token.chars().try_fold(0usize, |acc, c| {
+        let digit = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 10,
+            'A'..='Z' => c as u32 - 'A' as u32 + 36,
+            _ => return None,
+        };
+        (digit < radix)
+            .then(|| acc.checked_mul(radix as usize)?.checked_add(digit as usize))
+            .flatten()
+    })
 }
 
 fn flush_token(out: &mut String, token: &mut String, radix: u32, symtab: &[&str]) {
     if token.is_empty() {
         return;
     }
-    if let Ok(idx) = usize::from_str_radix(token, radix) {
+    if let Some(idx) = decode_token(token, radix) {
         if let Some(&word) = symtab.get(idx) {
             if !word.is_empty() {
                 out.push_str(word);
@@ -199,6 +215,20 @@ mod tests {
         let packed = "eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c.toString(a)+'\\\\b','g'),k[c]);return p}('0=\"1://2.3/4.5\";',6,6,'var|https|cdn|test|video|m3u8'.split('|'),0,{}))";
         let unpacked = unpack_js(packed).unwrap();
         assert_eq!(unpacked, r#"var="https://cdn.test/video.m3u8";"#);
+    }
+
+    #[test]
+    fn js_unpacker_handles_base62_and_escaped_quotes() {
+        // Index 10 is `a`, index 36 is `A`: they must map to different words.
+        let mut words = vec![""; 37];
+        words[10] = "low";
+        words[36] = "UP";
+        let packed = format!(
+            r"eval(function(p,a,c,k,e,d){{return p}}('a=\'A\';',62,37,'{}'.split('|'),0,{{}}))",
+            words.join("|")
+        );
+        assert_eq!(unpack_js(&packed).unwrap(), "low='UP';");
+        assert!(unpack_js("}('a',99,1,'x'.split('|'))").is_err());
     }
 
     #[test]

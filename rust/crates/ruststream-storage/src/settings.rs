@@ -122,8 +122,10 @@ pub struct Settings {
     pub setup_completed: bool,
     pub active_profile: String,
     pub sub_font_size: u16,
-    pub sub_delay_ms: i64,
     pub confirm_exit: bool,
+    pub double_tap_seek_secs: u16,
+    pub swipe_gestures_enabled: bool,
+    pub double_tap_seek_enabled: bool,
 }
 
 impl Default for Settings {
@@ -147,8 +149,10 @@ impl Default for Settings {
             setup_completed: false,
             active_profile: "Default".into(),
             sub_font_size: 42,
-            sub_delay_ms: 0,
             confirm_exit: false,
+            double_tap_seek_secs: 10,
+            swipe_gestures_enabled: true,
+            double_tap_seek_enabled: true,
         }
     }
 }

@@ -15,9 +15,9 @@ use ruststream_core::error::RustStreamError;
 use ruststream_http::client::{HttpClient, HttpConfig};
 use ruststream_player::libmpv::MpvRenderContext;
 use ruststream_player::{LibmpvBackend, PlayerBackend, PlayerCommand, UnavailablePlayer};
-use ruststream_plugins::PluginEntry;
+use ruststream_plugins::{safe_plugin_name, PluginEntry};
 use ruststream_storage::{AccentColor, AppLayout, BaseTheme, PlayerResize, Settings, Storage, WatchStatus};
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 slint::include_modules!();
 
@@ -56,7 +56,7 @@ impl InstallConfirmer for UiInstallConfirmer {
         let url = entry.url.clone();
         let sha256 = entry.sha256.clone().unwrap_or_else(|| "<missing>".into());
         let domains = if entry.permissions.allowed_domains.is_empty() {
-            "Any HTTPS domain (unrestricted)".to_string()
+            "none".to_string()
         } else {
             entry.permissions.allowed_domains.join(", ")
         };
@@ -113,11 +113,15 @@ fn apply_theme(ui: &AppWindow, settings: &Settings) {
     ui.set_selected_accent(accent_idx);
     ui.set_setting_autoplay_next(settings.autoplay_next);
     ui.set_setting_hwdec(settings.hwdec);
-    ui.set_setting_nsfw(settings.nsfw_enabled);
     ui.set_setting_doh(settings.doh_provider.clone().into());
     ui.set_setting_profile(settings.active_profile.clone().into());
     ui.set_setting_layout(format!("{:?}", settings.layout).into());
     ui.set_setting_sub_size(settings.sub_font_size.to_string().into());
+    ui.set_setting_resize_default(format!("{:?}", settings.resize_mode).into());
+    ui.set_setting_speed_default(format!("{:.2}x", settings.playback_speed).into());
+    ui.set_setting_double_tap_secs(settings.double_tap_seek_secs as i32);
+    ui.set_setting_swipe_gestures(settings.swipe_gestures_enabled);
+    ui.set_setting_double_tap_seek(settings.double_tap_seek_enabled);
     ui.set_player_resize_text(format!("{:?}", settings.resize_mode).into());
     ui.set_show_setup(!settings.setup_completed);
 }
@@ -137,9 +141,27 @@ fn app_data_dir() -> PathBuf {
 
 fn format_ms(ms: u64) -> String {
     let total_secs = ms / 1000;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("{mins:02}:{secs:02}")
+    let (hours, mins, secs) = (total_secs / 3600, total_secs / 60 % 60, total_secs % 60);
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Where a relative seek lands. A duration of 0 means unknown, as in a live stream.
+fn seek_target(position_ms: u64, duration_ms: u64, delta_ms: i64) -> u64 {
+    let target = position_ms.saturating_add_signed(delta_ms);
+    if duration_ms > 0 {
+        target.min(duration_ms)
+    } else {
+        target
+    }
+}
+
+/// Replacing a list rebuilds its rows and loses a click in progress, so skip it when nothing changed.
+fn same_items<T: PartialEq + 'static>(current: &ModelRc<T>, items: &[T]) -> bool {
+    current.row_count() == items.len() && current.iter().zip(items).all(|(a, b)| a == *b)
 }
 
 fn model_rc<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -282,11 +304,12 @@ fn spawn_missing_posters(
 }
 
 fn set_timed_toast(ui: &AppWindow, msg: SharedString) {
-    ui.set_toast_message(msg);
+    ui.set_toast_message(msg.clone());
     let weak = ui.as_weak();
     slint::Timer::single_shot(Duration::from_secs(4), move || {
         if let Some(ui) = weak.upgrade() {
-            if !ui.get_repo_loading() {
+            // A newer toast has its own timer.
+            if !ui.get_repo_loading() && ui.get_toast_message() == msg {
                 ui.set_toast_message("".into());
             }
         }
@@ -322,6 +345,59 @@ fn sync_state_to_ui(
         poster: cached_poster(cache, item.poster_url.as_deref()),
     };
 
+    use ruststream_core::models::TvType;
+    let home_buckets: [(&str, fn(TvType) -> bool); 7] = [
+        ("Movies", |t| matches!(t, TvType::Movie)),
+        ("TV Shows", |t| matches!(t, TvType::TvSeries)),
+        ("Anime", |t| matches!(t, TvType::Anime | TvType::AnimeMovie | TvType::Ova)),
+        ("Asian Drama", |t| matches!(t, TvType::AsianDrama)),
+        ("Documentaries", |t| matches!(t, TvType::Documentary)),
+        ("Live", |t| matches!(t, TvType::Live)),
+        ("More", |t| !matches!(
+            t,
+            TvType::Movie
+                | TvType::TvSeries
+                | TvType::Anime
+                | TvType::AnimeMovie
+                | TvType::Ova
+                | TvType::AsianDrama
+                | TvType::Documentary
+                | TvType::Live
+        )),
+    ];
+
+    let mut present_filters: Vec<SharedString> = Vec::new();
+    if let Some(h) = state.home.as_ref() {
+        for (label, pred) in home_buckets {
+            if h.items.iter().any(|r| r.list.iter().any(|i| pred(i.tv_type))) {
+                present_filters.push(label.into());
+            }
+        }
+    }
+    let home_filters: Vec<SharedString> = if present_filters.len() > 1 {
+        std::iter::once(SharedString::from("All"))
+            .chain(present_filters)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut active_filter = ui.get_selected_home_filter();
+    if active_filter.is_empty() || !home_filters.iter().any(|f| f == &active_filter) {
+        active_filter = "All".into();
+        ui.set_selected_home_filter(active_filter.clone());
+    }
+    ui.set_home_type_filters(model_rc(home_filters));
+
+    let filter_pred: Option<fn(TvType) -> bool> = if active_filter == "All" {
+        None
+    } else {
+        home_buckets
+            .iter()
+            .find(|(label, _)| *label == active_filter.as_str())
+            .map(|(_, pred)| *pred)
+    };
+
+    let mut hero_source: Option<&ruststream_core::models::SearchResponse> = None;
     let home_rows: Vec<HomeRow> = state
         .home
         .as_ref()
@@ -329,37 +405,29 @@ fn sync_state_to_ui(
             let mut rows: Vec<HomeRow> = h
                 .items
                 .iter()
-                .filter(|r| !r.list.is_empty())
-                .map(|row| HomeRow {
-                    name: row.name.clone().into(),
-                    cards: model_rc(row.list.iter().map(to_card).collect()),
+                .filter_map(|row| {
+                    let filtered: Vec<&ruststream_core::models::SearchResponse> = row
+                        .list
+                        .iter()
+                        .filter(|item| filter_pred.map_or(true, |p| p(item.tv_type)))
+                        .collect();
+                    if filtered.is_empty() {
+                        return None;
+                    }
+                    if hero_source.is_none() {
+                        hero_source = filtered.first().copied();
+                    }
+                    Some(HomeRow {
+                        name: row.name.clone().into(),
+                        cards: model_rc(filtered.into_iter().map(to_card).collect()),
+                    })
                 })
                 .collect();
 
-            if h.items.len() == 1 {
-                use ruststream_core::models::TvType;
+            if filter_pred.is_none() && h.items.len() == 1 {
                 let single = &h.items[0];
-                let buckets: [(&str, fn(TvType) -> bool); 7] = [
-                    ("Movies", |t| matches!(t, TvType::Movie)),
-                    ("TV Shows", |t| matches!(t, TvType::TvSeries)),
-                    ("Anime", |t| matches!(t, TvType::Anime | TvType::AnimeMovie | TvType::Ova)),
-                    ("Asian Drama", |t| matches!(t, TvType::AsianDrama)),
-                    ("Documentaries", |t| matches!(t, TvType::Documentary)),
-                    ("Live", |t| matches!(t, TvType::Live)),
-                    ("More", |t| !matches!(
-                        t,
-                        TvType::Movie
-                            | TvType::TvSeries
-                            | TvType::Anime
-                            | TvType::AnimeMovie
-                            | TvType::Ova
-                            | TvType::AsianDrama
-                            | TvType::Documentary
-                            | TvType::Live
-                    )),
-                ];
                 let mut split_rows = Vec::new();
-                for (label, pred) in buckets {
+                for (label, pred) in home_buckets {
                     if single.name.eq_ignore_ascii_case(label) {
                         continue;
                     }
@@ -384,12 +452,13 @@ fn sync_state_to_ui(
         })
         .unwrap_or_default();
 
-    if let Some(first_card) = state
-        .home
-        .as_ref()
-        .and_then(|h| h.items.first())
-        .and_then(|r| r.list.first())
-    {
+    if let Some(first_card) = hero_source.or_else(|| {
+        state
+            .home
+            .as_ref()
+            .and_then(|h| h.items.first())
+            .and_then(|r| r.list.first())
+    }) {
         ui.set_has_hero(true);
         ui.set_hero_item(to_card(first_card));
     } else {
@@ -449,7 +518,14 @@ fn sync_state_to_ui(
     let avail_plugins: Vec<PluginItem> = state
         .available_plugins
         .iter()
-        .map(|p| PluginItem {
+        .enumerate()
+        // The same plugin can be listed by several repos: show it once.
+        .filter(|(i, p)| {
+            !state.available_plugins[..*i]
+                .iter()
+                .any(|q| q.internal_name == p.internal_name && q.url == p.url)
+        })
+        .map(|(_, p)| PluginItem {
             name: p.name.clone().into(),
             internal_name: p.internal_name.clone().into(),
             version: p.version.to_string().into(),
@@ -457,7 +533,7 @@ fn sync_state_to_ui(
             url: p.url.clone().into(),
             sha256: p.sha256.clone().unwrap_or_default().into(),
             is_cs3: p.url.to_ascii_lowercase().ends_with(".cs3"),
-            installed: state.installed_plugins.contains(&p.internal_name),
+            installed: state.installed_plugins.contains(&safe_plugin_name(&p.internal_name)),
         })
         .collect();
     ui.set_added_repos(model_rc(
@@ -526,18 +602,59 @@ fn sync_state_to_ui(
         .iter()
         .enumerate()
         .map(|(i, l)| LinkItem {
-            label: if l.quality == 0 {
-                format!("{} #{}", l.name, i + 1).into()
-            } else {
-                format!("{} ({}p)", l.name, l.quality).into()
-            },
+            label: format_link_label(l, i).into(),
             index: i as i32,
         })
         .collect();
-    ui.set_player_links(model_rc(links));
+    if !same_items(&ui.get_player_links(), &links) {
+        ui.set_player_links(model_rc(links));
+    }
     ui.set_active_link_index(active_link_idx as i32);
 
     sync_playback_to_ui(ui, state);
+}
+
+fn sync_position_to_ui(ui: &AppWindow, pb: &ruststream_player::PlaybackState) {
+    ui.set_player_position_text(format_ms(pb.position_ms).into());
+    ui.set_player_duration_text(format_ms(pb.duration_ms).into());
+    ui.set_player_duration_ms(pb.duration_ms.min(i32::MAX as u64) as i32);
+    let remaining_ms = pb.duration_ms.saturating_sub(pb.position_ms);
+    ui.set_player_remaining_duration_text(format!("-{}", format_ms(remaining_ms)).into());
+    let frac = if pb.duration_ms > 0 {
+        (pb.position_ms as f32 / pb.duration_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ui.set_player_progress(frac);
+}
+
+/// Seek and show the new position at once, so quick repeats add up instead of starting from the last poll.
+fn seek_to(
+    rt: &tokio::runtime::Handle,
+    ctrl: &Arc<AppController>,
+    session: &Arc<Mutex<UiSession>>,
+    weak: &slint::Weak<AppWindow>,
+    position_ms: u64,
+) {
+    let playback = {
+        let mut s = session.lock().unwrap();
+        s.last_state.playback.position_ms = position_ms;
+        s.last_state.playback.clone()
+    };
+    if let Some(ui) = weak.upgrade() {
+        sync_position_to_ui(&ui, &playback);
+    }
+    let (ctrl, session, weak) = (Arc::clone(ctrl), Arc::clone(session), weak.clone());
+    rt.spawn(async move {
+        if let Ok(state) = ctrl.dispatch(AppEvent::SeekPlayback { position_ms }).await {
+            session.lock().unwrap().last_state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    sync_playback_to_ui(&ui, &state);
+                }
+            });
+        }
+    });
 }
 
 fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
@@ -576,8 +693,19 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
             .unwrap_or_default()
             .into(),
     );
-    ui.set_player_position_text(format_ms(pb.position_ms).into());
-    ui.set_player_duration_text(format_ms(pb.duration_ms).into());
+    sync_position_to_ui(ui, pb);
+    let video_codec = pb
+        .tracks
+        .iter()
+        .find(|t| t.track_type == "video" && t.selected)
+        .and_then(|t| t.codec.as_deref())
+        .map(|c| c.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    ui.set_player_video_info(video_codec.into());
+    let skip_label = active_skip_chapter(&pb.chapters, pb.position_ms)
+        .map(|(label, _)| label)
+        .unwrap_or("");
+    ui.set_player_skip_chapter_label(skip_label.into());
     ui.set_player_time_text(
         format!(
             "{} / {}",
@@ -586,17 +714,11 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
         )
         .into(),
     );
-    let frac = if pb.duration_ms > 0 {
-        (pb.position_ms as f32 / pb.duration_ms as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
     let buf_frac = if pb.duration_ms > 0 {
         (pb.buffered_ms as f32 / pb.duration_ms as f32).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    ui.set_player_progress(frac);
     ui.set_player_buffered_progress(buf_frac);
     let speed_str = format!(
         "{}x",
@@ -605,7 +727,232 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
             .trim_end_matches('.')
     );
     ui.set_player_speed_text(speed_str.into());
+    ui.set_player_speed_value(pb.speed);
     ui.set_player_volume(pb.volume as f32);
+    ui.set_player_sub_delay_ms(state.sub_delay_ms as i32);
+
+    let (sub_items, audio_items, video_items) = build_track_items(&pb.tracks);
+    ui.set_player_active_sub_id(sub_items.iter().find(|t| t.selected).map(|t| t.id).unwrap_or(-1));
+    ui.set_player_active_audio_id(audio_items.iter().find(|t| t.selected).map(|t| t.id).unwrap_or(-1));
+    ui.set_player_active_video_id(video_items.iter().find(|t| t.selected).map(|t| t.id).unwrap_or(-1));
+    if !same_items(&ui.get_player_subtitle_tracks(), &sub_items) {
+        ui.set_player_subtitle_tracks(model_rc(sub_items));
+    }
+    if !same_items(&ui.get_player_audio_tracks(), &audio_items) {
+        ui.set_player_audio_tracks(model_rc(audio_items));
+    }
+    if !same_items(&ui.get_player_video_tracks(), &video_items) {
+        ui.set_player_video_tracks(model_rc(video_items));
+    }
+}
+
+fn format_link_label(l: &ruststream_core::models::ExtractorLink, index: usize) -> String {
+    let src = l.source.trim();
+    let name = l.name.trim();
+    let base = match (src.is_empty(), name.is_empty()) {
+        (false, false) if !src.eq_ignore_ascii_case(name) => format!("{src} • {name}"),
+        (false, _) => src.to_string(),
+        (true, false) => name.to_string(),
+        (true, true) => format!("Source #{}", index + 1),
+    };
+    if l.quality > 0 && !base.contains(&format!("{}p", l.quality)) {
+        format!("{base} • {}p", l.quality)
+    } else {
+        base
+    }
+}
+
+fn language_name(raw: &str) -> String {
+    let clean = raw.trim();
+    let lookup = |code: &str| -> Option<&'static str> {
+        match code.to_ascii_lowercase().as_str() {
+            "en" | "eng" => Some("English"),
+            "ja" | "jpn" => Some("Japanese"),
+            "es" | "spa" => Some("Spanish"),
+            "fr" | "fre" | "fra" => Some("French"),
+            "de" | "ger" | "deu" => Some("German"),
+            "pt" | "por" => Some("Portuguese"),
+            "ar" | "ara" => Some("Arabic"),
+            "hi" | "hin" => Some("Hindi"),
+            "ko" | "kor" => Some("Korean"),
+            "zh" | "chi" | "zho" => Some("Chinese"),
+            "it" | "ita" => Some("Italian"),
+            "ru" | "rus" => Some("Russian"),
+            "tr" | "tur" => Some("Turkish"),
+            "vi" | "vie" => Some("Vietnamese"),
+            "th" | "tha" => Some("Thai"),
+            "id" | "ind" => Some("Indonesian"),
+            "pl" | "pol" => Some("Polish"),
+            "nl" | "dut" | "nld" => Some("Dutch"),
+            "sv" | "swe" => Some("Swedish"),
+            "no" | "nor" | "nob" | "nno" => Some("Norwegian"),
+            "da" | "dan" => Some("Danish"),
+            "fi" | "fin" => Some("Finnish"),
+            "el" | "gre" | "ell" => Some("Greek"),
+            "he" | "heb" => Some("Hebrew"),
+            "cs" | "cze" | "ces" => Some("Czech"),
+            "hu" | "hun" => Some("Hungarian"),
+            "ro" | "rum" | "ron" => Some("Romanian"),
+            "uk" | "ukr" => Some("Ukrainian"),
+            "bg" | "bul" => Some("Bulgarian"),
+            "hr" | "hrv" => Some("Croatian"),
+            "sr" | "srp" => Some("Serbian"),
+            "sk" | "slo" | "slk" => Some("Slovak"),
+            "sl" | "slv" => Some("Slovenian"),
+            "ms" | "may" | "msa" => Some("Malay"),
+            "tl" | "fil" | "tgl" => Some("Filipino"),
+            "bn" | "ben" => Some("Bengali"),
+            "ta" | "tam" => Some("Tamil"),
+            "te" | "tel" => Some("Telugu"),
+            "ur" | "urd" => Some("Urdu"),
+            "fa" | "per" | "fas" => Some("Persian"),
+            "und" => Some("Unknown"),
+            _ => None,
+        }
+    };
+    if let Some(name) = lookup(clean) {
+        return name.to_string();
+    }
+    let primary = clean.split(['-', '_']).next().unwrap_or(clean);
+    if let Some(name) = lookup(primary) {
+        return name.to_string();
+    }
+    clean.to_string()
+}
+
+fn build_track_items(
+    tracks: &[ruststream_player::MediaTrack],
+) -> (Vec<TrackItem>, Vec<TrackItem>, Vec<TrackItem>) {
+    let any_sub_selected = tracks
+        .iter()
+        .any(|t| t.track_type == "sub" && t.selected);
+    let mut subs = vec![TrackItem {
+        id: -1,
+        label: "No Subtitles".into(),
+        selected: !any_sub_selected,
+    }];
+    let mut audio = Vec::new();
+    let mut video = Vec::new();
+
+    for t in tracks {
+        match t.track_type.as_str() {
+            "sub" => {
+                let lang = t.lang.as_deref().map(language_name).filter(|s| !s.is_empty());
+                let title = t.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(l) = lang {
+                    parts.push(l);
+                }
+                if let Some(ti) = title {
+                    let ti_name = language_name(ti);
+                    if !parts.iter().any(|p| p.eq_ignore_ascii_case(&ti_name) || p.eq_ignore_ascii_case(ti)) {
+                        parts.push(ti.to_string());
+                    }
+                }
+                if parts.is_empty() {
+                    parts.push(format!("Subtitle #{}", t.id));
+                }
+                if t.external {
+                    parts.push("Online".into());
+                }
+                subs.push(TrackItem {
+                    id: t.id as i32,
+                    label: parts.join(" • ").into(),
+                    selected: t.selected,
+                });
+            }
+            "audio" => {
+                let lang = t
+                    .lang
+                    .as_deref()
+                    .map(language_name)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| t.title.clone())
+                    .unwrap_or_else(|| format!("Audio #{}", t.id));
+                let channels = match t.channels {
+                    Some(1) => Some("Mono".to_string()),
+                    Some(2) => Some("Stereo".to_string()),
+                    Some(6) => Some("5.1".to_string()),
+                    Some(8) => Some("7.1".to_string()),
+                    Some(n) if n > 0 => Some(format!("{n}ch")),
+                    _ => None,
+                };
+                let codec = t
+                    .codec
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_uppercase());
+                let mut parts = vec![lang];
+                if let Some(ch) = channels {
+                    parts.push(ch);
+                }
+                if let Some(c) = codec {
+                    parts.push(c);
+                }
+                audio.push(TrackItem {
+                    id: t.id as i32,
+                    label: parts.join(" • ").into(),
+                    selected: t.selected,
+                });
+            }
+            "video" => {
+                let mut parts: Vec<String> = Vec::new();
+                if let (Some(w), Some(h)) = (t.width, t.height) {
+                    if w > 0 && h > 0 {
+                        parts.push(format!("{w}x{h}"));
+                    }
+                }
+                if let Some(ti) = t.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(ti.to_string());
+                }
+                if let Some(c) = t.codec.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(c.to_ascii_uppercase());
+                }
+                if parts.is_empty() {
+                    parts.push(format!("Video #{}", t.id));
+                }
+                video.push(TrackItem {
+                    id: t.id as i32,
+                    label: parts.join(" • ").into(),
+                    selected: t.selected,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    (subs, audio, video)
+}
+
+fn active_skip_chapter(
+    chapters: &[ruststream_player::VideoChapter],
+    position_ms: u64,
+) -> Option<(&'static str, u64)> {
+    for ch in chapters {
+        if position_ms >= ch.start_ms && position_ms < ch.end_ms {
+            let t = ch.title.trim().to_ascii_lowercase();
+            let label = if t == "op" || t.contains("opening") || t.starts_with("op ") {
+                Some("Skip Opening")
+            } else if t.contains("intro") {
+                Some("Skip Intro")
+            } else if t == "ed" || t.contains("ending") || t.contains("outro") || t.starts_with("ed ") {
+                Some("Skip Ending")
+            } else if t.contains("credits") {
+                Some("Skip Credits")
+            } else if t.contains("recap") {
+                Some("Skip Recap")
+            } else if t.contains("preview") {
+                Some("Skip Preview")
+            } else {
+                None
+            };
+            if let Some(l) = label {
+                return Some((l, ch.end_ms));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -616,14 +963,29 @@ struct UiSession {
     last_state: AppState,
     play_generation: u64,
     play_task: Option<tokio::task::AbortHandle>,
+    /// What the player showed before the play request in progress.
+    url_before_play: Option<String>,
 }
 
-fn format_loading_title(session: &UiSession) -> String {
+impl UiSession {
+    /// Drop the play request in progress, if any, and ignore its result.
+    fn cancel_play(&mut self) {
+        self.play_generation = self.play_generation.wrapping_add(1);
+        if let Some(handle) = self.play_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn episode_index(state: &AppState, data: &str) -> Option<usize> {
+    state.detail.as_ref()?.episodes.iter().position(|e| e.data == data)
+}
+
+fn format_loading_title(session: &UiSession, data: &str) -> String {
     let Some(detail) = session.last_state.detail.as_ref() else {
         return "Checking sources...".into();
     };
-    if let Some(ep_name) = session
-        .active_episode_index
+    if let Some(ep_name) = episode_index(&session.last_state, data)
         .and_then(|i| detail.episodes.get(i))
         .and_then(|e| e.name.as_deref())
         .filter(|n| !n.is_empty())
@@ -644,15 +1006,18 @@ fn dispatch_async(
     open_detail: bool,
     toast: Option<String>,
 ) {
-    let is_play = matches!(event, AppEvent::PlayEpisode { .. });
-    let play_gen = if is_play {
+    let play_data = match &event {
+        AppEvent::PlayEpisode { data, .. } => Some(data.clone()),
+        _ => None,
+    };
+    let play_gen = if let Some(data) = &play_data {
         let (gen, title) = {
             let mut s = session.lock().unwrap();
-            if let Some(handle) = s.play_task.take() {
-                handle.abort();
+            if s.play_task.is_none() {
+                s.url_before_play = s.last_state.playback.active_url.clone();
             }
-            s.play_generation = s.play_generation.wrapping_add(1);
-            (s.play_generation, format_loading_title(&s))
+            s.cancel_play();
+            (s.play_generation, format_loading_title(&s, data))
         };
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_sources_loading_title(title.into());
@@ -669,6 +1034,8 @@ fn dispatch_async(
     let cache = Arc::clone(cache);
     let session_c = Arc::clone(session);
     let ui_weak_c = ui_weak.clone();
+    // Held until the handle is stored, so a play that ends at once cannot leave a stale handle.
+    let mut play_session = play_gen.map(|_| session.lock().unwrap());
     let handle = rt.spawn(async move {
         let res = ctrl.dispatch(event).await;
         if let Some(gen) = play_gen {
@@ -680,9 +1047,24 @@ fn dispatch_async(
         }
         match res {
             Ok(state) => {
+                let mut now_playing = None;
                 let link_idx = {
                     let mut s = session_c.lock().unwrap();
                     s.last_state = state.clone();
+                    // Only now does the player show this episode; until here the old one kept
+                    // running, and a failed load must leave its position and number alone.
+                    if let Some(data) = play_data {
+                        s.active_episode_index = episode_index(&state, &data);
+                        s.active_episode_data = data;
+                        now_playing = Some(s.active_episode_index);
+                    }
+                    if let Some(i) = state
+                        .links
+                        .iter()
+                        .position(|l| Some(&l.url) == state.playback.active_url.as_ref())
+                    {
+                        s.active_link_index = i;
+                    }
                     s.active_link_index
                 };
                 spawn_missing_posters(&rt_c, &http, &cache, &session_c, &ui_weak_c, &state);
@@ -691,6 +1073,12 @@ fn dispatch_async(
                     if let Some(ui) = ui_weak_c.upgrade() {
                         if play_gen.is_some() {
                             ui.set_sources_loading(false);
+                        }
+                        if let Some(idx) = now_playing {
+                            let count = state.detail.as_ref().map_or(0, |d| d.episodes.len());
+                            ui.set_player_active_episode_index(idx.map_or(-1, |i| i as i32));
+                            ui.set_has_prev_episode(idx.is_some_and(|i| i > 0));
+                            ui.set_has_next_episode(idx.is_some_and(|i| i + 1 < count));
                         }
                         sync_state_to_ui(&ui, &state, &cache_ui, open_detail, link_idx);
                         if let Some(msg) = toast {
@@ -712,8 +1100,8 @@ fn dispatch_async(
             }
         }
     });
-    if is_play {
-        session.lock().unwrap().play_task = Some(handle.abort_handle());
+    if let Some(s) = play_session.as_mut() {
+        s.play_task = Some(handle.abort_handle());
     }
 }
 
@@ -743,14 +1131,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if ctrl.state().await.providers.is_empty() {
             ctrl.register_provider(Arc::new(SampleCatalog)).await;
         }
-        if let Some(active) = ctrl.state().await.active_provider.clone() {
-            let _ = ctrl
-                .dispatch(AppEvent::LoadHome {
-                    provider: active,
-                    page: 1,
-                })
-                .await;
-        }
         Ok::<_, RustStreamError>(ctrl)
     })?);
 
@@ -778,6 +1158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     ui.set_player_engine_label(engine_label.into());
+    ui.global::<PlayerFormat>().on_time(|ms| format_ms(ms.max(0) as u64).into());
     apply_theme(&ui, &initial_state.settings);
     sync_state_to_ui(&ui, &initial_state, &image_cache, false, 0);
 
@@ -883,6 +1264,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &initial_state,
     );
 
+    // Loaded in the background so a slow or offline provider cannot delay the window.
+    if let Some(provider) = initial_state.active_provider.clone() {
+        dispatch_async(
+            &rt_handle,
+            &ctrl,
+            &image_http,
+            &image_cache,
+            ui.as_weak(),
+            &session,
+            AppEvent::LoadHome { provider, page: 1 },
+            false,
+            None,
+        );
+    }
+
     // Wire UI callbacks
     {
         let h = rt_handle.clone();
@@ -906,6 +1302,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 false,
                 None,
             );
+        });
+    }
+
+    {
+        let cache_c = Arc::clone(&image_cache);
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        ui.on_select_home_filter(move |filter| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_selected_home_filter(filter);
+                let (state, link_idx) = {
+                    let s = sess_c.lock().unwrap();
+                    (s.last_state.clone(), s.active_link_index)
+                };
+                sync_state_to_ui(&ui, &state, &cache_c, false, link_idx);
+            }
         });
     }
 
@@ -976,29 +1388,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_play_episode(move |provider, data| {
-            let ep_data: String = data.into();
-            {
-                let mut s = sess_c.lock().unwrap();
-                s.active_episode_data = ep_data.clone();
-                s.active_link_index = 0;
-                s.active_episode_index = s
-                    .last_state
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.episodes.iter().position(|e| e.data == ep_data));
-            }
-            if let Some(ui) = weak.upgrade() {
-                let (has_prev, has_next) = {
-                    let s = sess_c.lock().unwrap();
-                    let len = s.last_state.detail.as_ref().map(|d| d.episodes.len()).unwrap_or(0);
-                    match s.active_episode_index {
-                        Some(i) => (i > 0, i + 1 < len),
-                        None => (false, false),
-                    }
-                };
-                ui.set_has_prev_episode(has_prev);
-                ui.set_has_next_episode(has_next);
-            }
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1008,7 +1397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &sess_c,
                 AppEvent::PlayEpisode {
                     provider: provider.into(),
-                    data: ep_data,
+                    data: data.into(),
                 },
                 false,
                 None,
@@ -1017,19 +1406,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
+        let h = rt_handle.clone();
+        let ctrl_c = Arc::clone(&ctrl);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_cancel_play_loading(move || {
-            {
+            let before = {
                 let mut s = sess_c.lock().unwrap();
-                s.play_generation = s.play_generation.wrapping_add(1);
-                if let Some(handle) = s.play_task.take() {
-                    handle.abort();
-                }
-            }
+                s.cancel_play();
+                s.url_before_play.clone()
+            };
             if let Some(ui) = weak.upgrade() {
                 ui.set_sources_loading(false);
             }
+            let ctrl = Arc::clone(&ctrl_c);
+            let sess = Arc::clone(&sess_c);
+            let weak = weak.clone();
+            h.spawn(async move {
+                // The player may already be opening the cancelled stream; it would play unseen.
+                let Ok(mut state) = ctrl.dispatch(AppEvent::SyncPlayback).await else { return };
+                if state.playback.active_url == before {
+                    return;
+                }
+                if let Ok(stopped) = ctrl.dispatch(AppEvent::StopPlayback).await {
+                    state = stopped;
+                }
+                sess.lock().unwrap().last_state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        sync_playback_to_ui(&ui, &state);
+                    }
+                });
+            });
         });
     }
 
@@ -1212,7 +1620,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_player_toggle_play(move || {
-            let is_playing = sess_c.lock().unwrap().last_state.playback.is_playing;
+            let (is_playing, ended) = {
+                let s = sess_c.lock().unwrap();
+                (s.last_state.playback.is_playing, s.last_state.playback.eof_reached)
+            };
             let ev = if is_playing {
                 AppEvent::PausePlayback
             } else {
@@ -1222,6 +1633,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sess = Arc::clone(&sess_c);
             let weak = weak.clone();
             h.spawn(async move {
+                // The player ignores "play" at the end of a video, so start over.
+                if ended && !is_playing {
+                    let _ = ctrl.dispatch(AppEvent::SeekPlayback { position_ms: 0 }).await;
+                }
                 if let Ok(state) = ctrl.dispatch(ev).await {
                     sess.lock().unwrap().last_state = state.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1240,8 +1655,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_player_stop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sources_loading(false);
+                ui.window().set_fullscreen(false);
+            }
             let (detail_url, ep_data, pos, dur) = {
-                let s = sess_c.lock().unwrap();
+                let mut s = sess_c.lock().unwrap();
+                s.cancel_play();
                 (
                     s.last_state.detail.as_ref().map(|d| d.url.clone()),
                     s.active_episode_data.clone(),
@@ -1275,49 +1695,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_player_seek_delta(move |delta_secs| {
-            let (pos, dur) = {
-                let s = sess_c.lock().unwrap();
-                (
-                    s.last_state.playback.position_ms,
-                    s.last_state.playback.duration_ms,
-                )
-            };
-            let target = if delta_secs < 0 {
-                pos.saturating_sub((-delta_secs as u64) * 1000)
-            } else {
-                let next = pos.saturating_add((delta_secs as u64) * 1000);
-                if dur > 0 {
-                    next.min(dur)
-                } else {
-                    next
-                }
-            };
-            let ctrl = Arc::clone(&ctrl_c);
-            let sess = Arc::clone(&sess_c);
-            let weak = weak.clone();
-            h.spawn(async move {
-                if let Ok(state) = ctrl
-                    .dispatch(AppEvent::SeekPlayback {
-                        position_ms: target,
-                    })
-                    .await
-                {
-                    sess.lock().unwrap().last_state = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            sync_playback_to_ui(&ui, &state);
-                        }
-                    });
-                }
-            });
-        });
-    }
 
     {
         let h = rt_handle.clone();
@@ -1326,25 +1703,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_player_seek_fraction(move |frac| {
             let dur = sess_c.lock().unwrap().last_state.playback.duration_ms;
-            let target = ((dur as f32) * frac.clamp(0.0, 1.0)) as u64;
-            let ctrl = Arc::clone(&ctrl_c);
-            let sess = Arc::clone(&sess_c);
-            let weak = weak.clone();
-            h.spawn(async move {
-                if let Ok(state) = ctrl
-                    .dispatch(AppEvent::SeekPlayback {
-                        position_ms: target,
-                    })
-                    .await
-                {
-                    sess.lock().unwrap().last_state = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            sync_playback_to_ui(&ui, &state);
-                        }
-                    });
-                }
-            });
+            let target = (dur as f64 * frac.clamp(0.0, 1.0) as f64) as u64;
+            seek_to(&h, &ctrl_c, &sess_c, &weak, target);
         });
     }
 
@@ -1378,9 +1738,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
-        ui.on_player_select_link(move |idx| {
-            let idx_usize = idx.max(0) as usize;
-            sess_c.lock().unwrap().active_link_index = idx_usize;
+        ui.on_player_select_link(move |idx, sub_id| {
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1388,7 +1746,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cache_c,
                 weak.clone(),
                 &sess_c,
-                AppEvent::SelectLink { index: idx_usize },
+                AppEvent::SelectLink {
+                    index: idx.max(0) as usize,
+                    subtitle_id: (sub_id >= 0).then_some(sub_id as i64),
+                },
                 false,
                 None,
             );
@@ -1450,7 +1811,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match key.as_str() {
                 "autoplay" => settings.autoplay_next = !settings.autoplay_next,
                 "hwdec" => settings.hwdec = !settings.hwdec,
-                "nsfw" => settings.nsfw_enabled = !settings.nsfw_enabled,
                 "doh" => {
                     settings.doh_provider = match settings.doh_provider.as_str() {
                         "cloudflare" => "google".into(),
@@ -1477,6 +1837,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         42 => 52,
                         52 => 32,
                         _ => 42,
+                    };
+                }
+                "resize" => {
+                    settings.resize_mode = match settings.resize_mode {
+                        PlayerResize::Fit => PlayerResize::Fill,
+                        PlayerResize::Fill => PlayerResize::Zoom,
+                        PlayerResize::Zoom => PlayerResize::Fit,
+                    };
+                }
+                "speed" => {
+                    settings.playback_speed = match (settings.playback_speed * 100.0).round() as i32 {
+                        100 => 1.25,
+                        125 => 1.5,
+                        150 => 2.0,
+                        200 => 0.75,
+                        _ => 1.0,
+                    };
+                }
+                "swipe" => settings.swipe_gestures_enabled = !settings.swipe_gestures_enabled,
+                "doubletap" => settings.double_tap_seek_enabled = !settings.double_tap_seek_enabled,
+                "seeksecs" => {
+                    settings.double_tap_seek_secs = match settings.double_tap_seek_secs {
+                        5 => 10,
+                        10 => 15,
+                        15 => 20,
+                        20 => 30,
+                        _ => 5,
                     };
                 }
                 _ => return,
@@ -1542,7 +1929,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &cache_c,
                         weak.clone(),
                         &sess_c,
-                        AppEvent::UpdateSettings { settings },
+                        AppEvent::RefreshLibrary,
                         false,
                         Some("Backup restored".into()),
                     );
@@ -1588,23 +1975,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_player_prev_episode(move || {
-            let next_ep = {
-                let mut s = sess_c.lock().unwrap();
+            let (provider, data) = {
+                let s = sess_c.lock().unwrap();
                 let Some(idx) = s.active_episode_index.filter(|&i| i > 0) else {
                     return;
                 };
                 let new_idx = idx - 1;
                 let Some(d) = &s.last_state.detail else { return; };
                 let Some(ep) = d.episodes.get(new_idx) else { return; };
-                let res = (d.api_name.clone(), ep.data.clone(), new_idx, d.episodes.len());
-                s.active_episode_index = Some(new_idx);
-                s.active_episode_data = res.1.clone();
-                res
+                (d.api_name.clone(), ep.data.clone())
             };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_has_prev_episode(next_ep.2 > 0);
-                ui.set_has_next_episode(next_ep.2 + 1 < next_ep.3);
-            }
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1613,8 +1993,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 weak.clone(),
                 &sess_c,
                 AppEvent::PlayEpisode {
-                    provider: next_ep.0,
-                    data: next_ep.1,
+                    provider,
+                    data,
                 },
                 false,
                 None,
@@ -1629,21 +2009,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_player_next_episode(move || {
-            let next_ep = {
-                let mut s = sess_c.lock().unwrap();
+            let (provider, data) = {
+                let s = sess_c.lock().unwrap();
                 let Some(idx) = s.active_episode_index else { return; };
                 let new_idx = idx + 1;
                 let Some(d) = &s.last_state.detail else { return; };
                 let Some(ep) = d.episodes.get(new_idx) else { return; };
-                let res = (d.api_name.clone(), ep.data.clone(), new_idx, d.episodes.len());
-                s.active_episode_index = Some(new_idx);
-                s.active_episode_data = res.1.clone();
-                res
+                (d.api_name.clone(), ep.data.clone())
             };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_has_prev_episode(next_ep.2 > 0);
-                ui.set_has_next_episode(next_ep.2 + 1 < next_ep.3);
-            }
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1652,8 +2025,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 weak.clone(),
                 &sess_c,
                 AppEvent::PlayEpisode {
-                    provider: next_ep.0,
-                    data: next_ep.1,
+                    provider,
+                    data,
                 },
                 false,
                 None,
@@ -1667,15 +2040,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
-        ui.on_player_cycle_speed(move || {
-            const SPEEDS: [f32; 6] = [1.0, 1.25, 1.5, 2.0, 0.5, 0.75];
-            let cur = sess_c.lock().unwrap().last_state.playback.speed;
-            let idx = SPEEDS
-                .iter()
-                .position(|&s| (s - cur).abs() < 0.05)
-                .map(|i| (i + 1) % SPEEDS.len())
-                .unwrap_or(0);
-            let next = SPEEDS[idx];
+        ui.on_player_select_audio_track(move |id| {
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1683,9 +2048,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cache_c,
                 weak.clone(),
                 &sess_c,
-                AppEvent::SetSpeed { speed: next },
+                AppEvent::SelectAudioTrack {
+                    id: (id >= 0).then_some(id as i64),
+                },
                 false,
-                Some(format!("Speed: {next}x")),
+                None,
             );
         });
     }
@@ -1696,7 +2063,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
-        ui.on_player_cycle_audio(move || {
+        ui.on_player_select_subtitle_track(move |id| {
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1704,9 +2071,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cache_c,
                 weak.clone(),
                 &sess_c,
-                AppEvent::CycleAudio,
+                AppEvent::SelectSubtitleTrack {
+                    id: (id >= 0).then_some(id as i64),
+                },
                 false,
-                Some("Cycled audio track".into()),
+                None,
             );
         });
     }
@@ -1717,7 +2086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
-        ui.on_player_cycle_subtitle(move || {
+        ui.on_player_select_video_track(move |id| {
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1725,9 +2094,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cache_c,
                 weak.clone(),
                 &sess_c,
-                AppEvent::CycleSubtitle,
+                AppEvent::SelectVideoTrack {
+                    id: (id >= 0).then_some(id as i64),
+                },
                 false,
-                Some("Cycled subtitle track".into()),
+                None,
             );
         });
     }
@@ -1805,9 +2176,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
+        let before_mute = std::cell::Cell::new(100u8);
         ui.on_player_toggle_mute(move || {
-            let cur_vol = sess_c.lock().unwrap().last_state.playback.volume;
-            let new_vol = if cur_vol > 0 { 0 } else { 100 };
+            // Not last_state: swipe and wheel changes reach it only with the next poll.
+            let cur_vol = weak.upgrade().map_or(100, |ui| ui.get_player_volume() as u8);
+            let new_vol = if cur_vol > 0 {
+                before_mute.set(cur_vol);
+                0
+            } else {
+                before_mute.get()
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.set_player_volume(new_vol as f32);
+            }
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1832,25 +2213,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schedule_auto_hide = {
         let timer = Rc::clone(&auto_hide_timer);
         let weak = ui.as_weak();
-        let h = rt_handle.clone();
-        let p = Arc::clone(&player_ref);
         Rc::new(move || {
             let weak_c = weak.clone();
-            let h_c = h.clone();
-            let p_c = Arc::clone(&p);
             timer.start(
                 slint::TimerMode::SingleShot,
                 Duration::from_millis(spec::AUTO_HIDE_DELAY_MS),
                 move || {
                     if let Some(ui) = weak_c.upgrade() {
-                        if ui.get_player_active() && ui.get_player_playing() {
+                        // When the controls stop being busy the UI starts this timer again.
+                        if ui.get_player_active() && ui.get_player_playing() && !ui.get_player_busy() {
                             ui.set_player_controls_visible(false);
-                            let p_inner = Arc::clone(&p_c);
-                            h_c.spawn(async move {
-                                let _ = p_inner
-                                    .send(PlayerCommand::SetSubtitleMarginY(spec::SUBTITLE_DEFAULT_ELEVATION))
-                                    .await;
-                            });
                         }
                     }
                 },
@@ -1868,7 +2240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Duration::from_millis(spec::PAUSED_SCRIM_DELAY_MS),
                 move || {
                     if let Some(ui) = weak_c.upgrade() {
-                        if ui.get_player_active() && !ui.get_player_playing() {
+                        if ui.get_player_active() && !ui.get_player_playing() && !ui.get_player_busy() {
                             ui.set_player_show_scrim(true);
                             ui.set_player_controls_visible(false);
                         }
@@ -1902,10 +2274,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sched_scrim = Rc::clone(&schedule_scrim);
         let scrim_t = Rc::clone(&scrim_timer);
         let weak = ui.as_weak();
-        let h = rt_handle.clone();
-        let p = Arc::clone(&player_ref);
         ui.on_player_user_interaction(move || {
             if let Some(ui) = weak.upgrade() {
+                ui.set_player_controls_visible(true);
                 ui.set_player_show_scrim(false);
                 if ui.get_player_playing() {
                     scrim_t.stop();
@@ -1913,11 +2284,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     sched_scrim();
                 }
-                let margin = if ui.get_player_controls_visible() { 70 } else { spec::SUBTITLE_DEFAULT_ELEVATION };
-                let p_c = Arc::clone(&p);
-                h.spawn(async move {
-                    let _ = p_c.send(PlayerCommand::SetSubtitleMarginY(margin)).await;
-                });
             }
         });
     }
@@ -1926,8 +2292,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sched_scrim = Rc::clone(&schedule_scrim);
         let scrim_t = Rc::clone(&scrim_timer);
         let weak = ui.as_weak();
-        let h = rt_handle.clone();
-        let p = Arc::clone(&player_ref);
         ui.on_player_video_clicked(move || {
             if let Some(ui) = weak.upgrade() {
                 let next = !ui.get_player_controls_visible();
@@ -1939,21 +2303,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if !ui.get_player_playing() {
                     sched_scrim();
                 }
-                let margin = if next { 70 } else { spec::SUBTITLE_DEFAULT_ELEVATION };
-                let p_c = Arc::clone(&p);
-                h.spawn(async move {
-                    let _ = p_c.send(PlayerCommand::SetSubtitleMarginY(margin)).await;
-                });
             }
         });
     }
     {
+        let h = rt_handle.clone();
+        let p = Arc::clone(&player_ref);
+        ui.on_player_chrome_changed(move |visible| {
+            let margin = if visible { spec::SUBTITLE_CONTROLS_ELEVATION } else { spec::SUBTITLE_DEFAULT_ELEVATION };
+            let p_c = Arc::clone(&p);
+            h.spawn(async move {
+                let _ = p_c.send(PlayerCommand::SetSubtitleMarginY(margin)).await;
+            });
+        });
+    }
+    {
+        let sched_hide = Rc::clone(&schedule_auto_hide);
         let weak = ui.as_weak();
         ui.on_player_toggle_lock(move || {
             if let Some(ui) = weak.upgrade() {
                 let next = !ui.get_player_locked();
                 ui.set_player_locked(next);
                 ui.set_player_controls_visible(true);
+                if ui.get_player_playing() {
+                    sched_hide();
+                }
             }
         });
     }
@@ -1965,6 +2339,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_player_set_speed(move |speed| {
+            // Shown at once so repeated clicks on + and − add up.
+            if let Some(ui) = weak.upgrade() {
+                ui.set_player_speed_value(speed);
+            }
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1974,8 +2352,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &sess_c,
                 AppEvent::SetSpeed { speed },
                 false,
-                Some(format!("Speed: {speed:.2}x")),
+                None,
             );
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_player_skip_op(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_player_seek_delta((spec::SKIP_OP_SEEK_MS / 1000) as i32);
+            }
+        });
+    }
+    {
+        let h = rt_handle.clone();
+        let ctrl_c = Arc::clone(&ctrl);
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        let hud = Rc::clone(&show_hud_briefly);
+        ui.on_player_seek_delta(move |delta_secs| {
+            let target = {
+                let s = sess_c.lock().unwrap();
+                let pb = &s.last_state.playback;
+                seek_target(pb.position_ms, pb.duration_ms, delta_secs as i64 * 1000)
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.set_player_seek_indicator(format!("{delta_secs:+}s").into());
+                hud();
+            }
+            seek_to(&h, &ctrl_c, &sess_c, &weak, target);
+        });
+    }
+    {
+        let h = rt_handle.clone();
+        let ctrl_c = Arc::clone(&ctrl);
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        ui.on_player_skip_chapter(move || {
+            let target = {
+                let s = sess_c.lock().unwrap();
+                active_skip_chapter(
+                    &s.last_state.playback.chapters,
+                    s.last_state.playback.position_ms,
+                )
+                .map(|(_, end_ms)| end_ms)
+            };
+            if let Some(position_ms) = target {
+                seek_to(&h, &ctrl_c, &sess_c, &weak, position_ms);
+            }
         });
     }
     {
@@ -1985,15 +2409,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
-        let hud = Rc::clone(&show_hud_briefly);
-        ui.on_player_skip_op(move || {
-            let pos = sess_c.lock().unwrap().last_state.playback.position_ms as i64;
-            let dur = sess_c.lock().unwrap().last_state.playback.duration_ms as i64;
-            let target = (pos + spec::SKIP_OP_SEEK_MS).min(dur.max(0)) as u64;
-            if let Some(ui) = weak.upgrade() {
-                ui.set_player_seek_indicator("+85s".into());
-                hud();
-            }
+        ui.on_player_adjust_sub_delay(move |delta| {
+            let delta_ms = if delta == 0 {
+                let cur = weak
+                    .upgrade()
+                    .map(|u| u.get_player_sub_delay_ms())
+                    .unwrap_or(0);
+                if let Some(u) = weak.upgrade() {
+                    u.set_player_sub_delay_ms(0);
+                }
+                -(cur as i64)
+            } else {
+                if let Some(u) = weak.upgrade() {
+                    u.set_player_sub_delay_ms(u.get_player_sub_delay_ms() + delta);
+                }
+                delta as i64
+            };
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -2001,7 +2432,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cache_c,
                 weak.clone(),
                 &sess_c,
-                AppEvent::SeekPlayback { position_ms: target },
+                AppEvent::AdjustSubDelay { delta_ms },
                 false,
                 None,
             );
@@ -2015,7 +2446,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let next = !ui.get_player_compressor();
                 ui.set_player_compressor(next);
-                ui.set_toast_message(
+                set_timed_toast(
+                    &ui,
                     if next { "Audio compressor: On" } else { "Audio compressor: Off" }.into(),
                 );
                 let p_c = Arc::clone(&p);
@@ -2033,22 +2465,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let http_c = image_http.clone();
         let cache_c = Arc::clone(&image_cache);
         ui.on_player_select_episode(move |idx| {
-            let idx = idx as usize;
-            let (provider, ep_data, has_next) = {
-                let mut s = sess_c.lock().unwrap();
+            let (provider, data) = {
+                let s = sess_c.lock().unwrap();
                 let Some(d) = s.last_state.detail.as_ref() else { return; };
-                let Some(ep) = d.episodes.get(idx) else { return; };
-                let api_name = d.api_name.clone();
-                let ep_data = ep.data.clone();
-                let has_next = idx + 1 < d.episodes.len();
-                s.active_episode_data = ep_data.clone();
-                s.active_episode_index = Some(idx);
-                (api_name, ep_data, has_next)
+                let Some(ep) = d.episodes.get(idx as usize) else { return; };
+                (d.api_name.clone(), ep.data.clone())
             };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_player_active_episode_index(idx as i32);
-                ui.set_has_next_episode(has_next);
-            }
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -2058,10 +2480,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &sess_c,
                 AppEvent::PlayEpisode {
                     provider,
-                    data: ep_data,
+                    data,
                 },
                 false,
-                Some("Loading episode...".into()),
+                None,
             );
         });
     }
@@ -2166,22 +2588,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = ui.as_weak();
+        let sess_c = Arc::clone(&session);
         let hud = Rc::clone(&show_hud_briefly);
         ui.on_player_swipe_seek_preview(move |secs| {
             if let Some(ui) = weak.upgrade() {
-                let label = if secs >= 0 { format!("+{secs}s") } else { format!("{secs}s") };
-                ui.set_player_seek_indicator(label.into());
+                let target = {
+                    let s = sess_c.lock().unwrap();
+                    let pb = &s.last_state.playback;
+                    seek_target(pb.position_ms, pb.duration_ms, secs as i64 * 1000)
+                };
+                ui.set_player_seek_indicator(format!("{secs:+}s • {}", format_ms(target)).into());
                 hud();
             }
         });
     }
     {
         let weak = ui.as_weak();
-        let hud = Rc::clone(&show_hud_briefly);
         ui.on_player_swipe_seek_commit(move |secs| {
             if let Some(ui) = weak.upgrade() {
-                ui.set_player_seek_indicator("".into());
-                hud();
                 ui.invoke_player_seek_delta(secs);
             }
         });
@@ -2242,6 +2666,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Poll libmpv playback state every 500ms while active
     let sync_timer = slint::Timer::default();
     let tick_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let was_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shown_error = Arc::new(Mutex::new(None::<String>));
     {
         let h = rt_handle.clone();
         let ctrl_c = Arc::clone(&ctrl);
@@ -2263,6 +2689,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ctrl = Arc::clone(&ctrl_c);
             let sess = Arc::clone(&sess_c);
             let weak = weak.clone();
+            let was_eof = Arc::clone(&was_eof);
+            let shown_error = Arc::clone(&shown_error);
             h.spawn(async move {
                 if let Ok(state) = ctrl.dispatch(AppEvent::SyncPlayback).await {
                     if n % 10 == 0 && state.playback.is_playing && state.playback.position_ms > 0 {
@@ -2281,10 +2709,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
                             sync_playback_to_ui(&ui, &state);
-                            if let Some(err) = &state.playback.last_error {
-                                ui.set_toast_message(format!("Player error: {err}").into());
+                            // Once per error: the player keeps reporting it until the next load.
+                            let err = state.playback.last_error.clone();
+                            let previous = std::mem::replace(&mut *shown_error.lock().unwrap(), err.clone());
+                            if let Some(err) = err.filter(|e| previous.as_ref() != Some(e)) {
+                                set_timed_toast(
+                                    &ui,
+                                    format!("Playback failed: {err}. Try another source.").into(),
+                                );
                             }
-                            if state.playback.eof_reached
+                            // Advance once per ended episode: the player keeps reporting the end
+                            // for as long as the next episode is loading.
+                            let eof = state.playback.eof_reached;
+                            let seen = was_eof.swap(eof, std::sync::atomic::Ordering::Relaxed);
+                            if eof
+                                && !seen
                                 && state.settings.autoplay_next
                                 && ui.get_has_next_episode()
                             {
@@ -2303,12 +2742,117 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_ms;
+    use super::{
+        active_skip_chapter, build_track_items, format_link_label, format_ms, language_name, model_rc,
+        same_items, seek_target,
+    };
+    use ruststream_core::models::ExtractorLink;
+    use ruststream_player::{MediaTrack, VideoChapter};
+
+    #[test]
+    fn unchanged_lists_are_not_replaced() {
+        let current = model_rc(vec![1, 2]);
+        assert!(same_items(&current, &[1, 2]));
+        assert!(!same_items(&current, &[1, 3]));
+        assert!(!same_items(&current, &[1]));
+    }
 
     #[test]
     fn format_ms_renders_mm_ss() {
         assert_eq!(format_ms(0), "00:00");
         assert_eq!(format_ms(65_000), "01:05");
-        assert_eq!(format_ms(3_600_000), "60:00");
+        assert_eq!(format_ms(3_600_000), "1:00:00");
+        assert_eq!(format_ms(7_384_000), "2:03:04");
+    }
+
+    #[test]
+    fn seek_target_stays_inside_the_video() {
+        assert_eq!(seek_target(5_000, 60_000, -10_000), 0);
+        assert_eq!(seek_target(55_000, 60_000, 10_000), 60_000);
+        // Unknown duration must not send the player back to the start.
+        assert_eq!(seek_target(55_000, 0, 85_000), 140_000);
+    }
+
+    #[test]
+    fn format_link_label_includes_source_and_provider_without_duplication() {
+        let mut link = ExtractorLink::new("VidSrc", "StreamX", "https://example.com/v.m3u8", true);
+        link.quality = 1080;
+        assert_eq!(format_link_label(&link, 0), "VidSrc • StreamX • 1080p");
+
+        let same = ExtractorLink::new("StreamX", "StreamX", "https://example.com/v.mp4", false);
+        assert_eq!(format_link_label(&same, 0), "StreamX");
+    }
+
+    #[test]
+    fn language_name_maps_iso_codes_and_builds_track_items() {
+        assert_eq!(language_name("eng"), "English");
+        assert_eq!(language_name("ja-JP"), "Japanese");
+
+        let tracks = vec![
+            MediaTrack {
+                id: 1,
+                track_type: "video".into(),
+                title: None,
+                lang: None,
+                codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                channels: None,
+                selected: true,
+                external: false,
+            },
+            MediaTrack {
+                id: 1,
+                track_type: "audio".into(),
+                title: None,
+                lang: Some("jpn".into()),
+                codec: Some("aac".into()),
+                width: None,
+                height: None,
+                channels: Some(2),
+                selected: true,
+                external: false,
+            },
+            MediaTrack {
+                id: 2,
+                track_type: "sub".into(),
+                title: Some("Signs".into()),
+                lang: Some("en".into()),
+                codec: None,
+                width: None,
+                height: None,
+                channels: None,
+                selected: false,
+                external: true,
+            },
+        ];
+        let (subs, audio, video) = build_track_items(&tracks);
+        assert_eq!(subs[0].label.as_str(), "No Subtitles");
+        assert!(subs[0].selected);
+        assert_eq!(subs[1].label.as_str(), "English • Signs • Online");
+        assert_eq!(audio[0].label.as_str(), "Japanese • Stereo • AAC");
+        assert_eq!(video[0].label.as_str(), "1920x1080 • H264");
+    }
+
+    #[test]
+    fn active_skip_chapter_only_matches_inside_skip_chapters() {
+        let chapters = vec![
+            VideoChapter {
+                title: "Opening".into(),
+                start_ms: 90_000,
+                end_ms: 180_000,
+            },
+            VideoChapter {
+                title: "Main Episode".into(),
+                start_ms: 180_000,
+                end_ms: 1200_000,
+            },
+        ];
+        assert_eq!(active_skip_chapter(&chapters, 30_000), None);
+        assert_eq!(
+            active_skip_chapter(&chapters, 100_000),
+            Some(("Skip Opening", 180_000))
+        );
+        assert_eq!(active_skip_chapter(&chapters, 200_000), None);
     }
 }

@@ -7,13 +7,14 @@ use serde::{Deserialize, Serialize};
 pub const ABI_VERSION: i32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderInfo {
     pub name: String,
     pub main_url: String,
     pub lang: String,
     pub supported_types: Vec<String>,
     pub has_main_page: bool,
+    pub main_pages: Vec<MainPageRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -381,6 +382,7 @@ mod tests {
                 lang: "en".into(),
                 supported_types: vec!["Movie".into()],
                 has_main_page: false,
+                main_pages: Vec::new(),
             }
         }
         fn get_main_page(&self, _: u32, _: MainPageRequest) -> Result<HomePageResponse, String> {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -7,7 +7,8 @@ use crate::api::{ExtractorApi, MainApi};
 /// Thread-safe registry of active `MainApi` providers and `ExtractorApi` hosts.
 #[derive(Default, Clone)]
 pub struct ApiHolder {
-    providers: Arc<RwLock<HashMap<String, Arc<dyn MainApi>>>>,
+    // Ordered, so the default provider and search order are the same on every launch.
+    providers: Arc<RwLock<BTreeMap<String, Arc<dyn MainApi>>>>,
     extractors: Arc<RwLock<Vec<Arc<dyn ExtractorApi>>>>,
 }
 
@@ -79,6 +80,7 @@ mod tests {
                 lang: "en".into(),
                 supported_types: vec![TvType::Movie],
                 has_main_page: true,
+                main_pages: Vec::new(),
             }
         }
 

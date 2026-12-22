@@ -15,6 +15,7 @@ impl Provider for SampleWasmProvider {
             lang: "en".into(),
             supported_types: vec!["Movie".into()],
             has_main_page: true,
+            main_pages: Vec::new(),
         }
     }
 

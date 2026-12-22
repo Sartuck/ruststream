@@ -16,10 +16,10 @@ use ruststream_downloads::{DownloadJob, DownloadManager};
 use ruststream_extractors::register_builtin_extractors;
 use ruststream_http::client::{HttpClient, HttpConfig};
 use ruststream_http::doh::DohProvider;
-use ruststream_player::{LoadOptions, PlaybackState, PlayerBackend, PlayerCommand, ResizeMode};
+use ruststream_player::{LoadOptions, MediaTrack, PlaybackState, PlayerBackend, PlayerCommand, ResizeMode};
 use ruststream_plugins::{
     cs3_android::{cs3_supported_on_platform, Cs3Bridge, Cs3Plugin},
-    validate_media_url, HostHttpPolicy, PluginEntry, PluginManager, WasmPlugin,
+    safe_plugin_name, validate_media_url, verify_sha256, HostHttpPolicy, PluginEntry, PluginManager, WasmPlugin,
 };
 use ruststream_storage::{Bookmark, PlayerResize, ResumePosition, Settings, Storage, WatchStatus};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,9 @@ pub struct AppState {
     pub available_plugins: Vec<PluginEntry>,
     pub installed_plugins: Vec<String>,
     pub settings: Settings,
+    /// Subtitle shift for the episode being played; it fixes one file, so it is not a saved setting.
+    #[serde(default)]
+    pub sub_delay_ms: i64,
     #[serde(default)]
     pub loading: bool,
     #[serde(default)]
@@ -65,11 +68,18 @@ pub enum AppEvent {
     SeekPlayback { position_ms: u64 },
     SetVolume { volume: u8 },
     SetSpeed { speed: f32 },
-    CycleAudio,
-    CycleSubtitle,
+    SelectAudioTrack { id: Option<i64> },
+    SelectSubtitleTrack { id: Option<i64> },
+    SelectVideoTrack { id: Option<i64> },
     CycleResize,
     AdjustSubDelay { delta_ms: i64 },
-    SelectLink { index: usize },
+    /// `subtitle_id` is the wanted track of the current source (`None`: off); it is matched to the
+    /// same track of the new source.
+    SelectLink {
+        index: usize,
+        #[serde(default)]
+        subtitle_id: Option<i64>,
+    },
     SkipLoading,
     FailoverNext,
     PreloadEpisode { provider: String, data: String },
@@ -175,7 +185,7 @@ impl AppController {
 
         let mgr = PluginManager::new(&plugins_dir)?;
         let installed_plugins = mgr.list_installed()?;
-        for plugin in mgr.load_all()? {
+        for plugin in mgr.load_all(&holder)? {
             holder.register_provider(plugin).await;
         }
 
@@ -188,10 +198,7 @@ impl AppController {
         let active_provider = providers.first().map(|p| p.name.clone());
         let bookmarks = storage.list_bookmarks(None)?;
         let history = storage.list_history(50)?;
-        let repos: Vec<String> = storage
-            .get_setting("repos")?
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let repos = load_repos(&storage)?;
 
         let initial_state = AppState {
             providers,
@@ -277,7 +284,37 @@ impl AppController {
         match event {
             AppEvent::LoadHome { provider, page } => {
                 let api = self.get_provider(&provider).await?;
-                let home = api.get_main_page(page, &MainPageRequest::default()).await?;
+                let main_pages = api.info().main_pages;
+                let mut home = if main_pages.is_empty() {
+                    api.get_main_page(page, &MainPageRequest::default()).await?
+                } else {
+                    let mut items = Vec::new();
+                    let mut has_next = false;
+                    let mut last_err = None;
+                    for req in &main_pages {
+                        match api.get_main_page(page, req).await {
+                            Ok(mut resp) => {
+                                has_next |= resp.has_next;
+                                for row in &mut resp.items {
+                                    if row.name.is_empty() {
+                                        row.name = req.name.clone();
+                                    }
+                                }
+                                items.extend(resp.items);
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if items.is_empty() {
+                        if let Some(e) = last_err {
+                            return Err(e);
+                        }
+                    }
+                    HomePageResponse { items, has_next }
+                };
+                for row in &mut home.items {
+                    fill_api_name(&mut row.list, &provider);
+                }
                 let mut st = self.state.write().await;
                 st.active_provider = Some(provider);
                 st.home = Some(home);
@@ -288,6 +325,7 @@ impl AppController {
                 let mut results = Vec::new();
                 for api in providers {
                     if let Ok(mut hits) = api.search(&query, page).await {
+                        fill_api_name(&mut hits, &api.info().name);
                         results.append(&mut hits);
                     }
                 }
@@ -297,7 +335,9 @@ impl AppController {
             }
             AppEvent::LoadDetail { provider, url } => {
                 let api = self.get_provider(&provider).await?;
-                let detail = api.load(&url).await?;
+                let mut detail = api.load(&url).await?;
+                // Playback looks the provider up by this name, so do not trust the plugin to set it.
+                detail.api_name = provider;
                 let mut st = self.state.write().await;
                 st.detail = Some(detail);
                 st.error = None;
@@ -305,7 +345,14 @@ impl AppController {
             AppEvent::PlayEpisode { provider, data } => {
                 let api = self.get_provider(&provider).await?;
                 let allow_lan = api.allow_lan();
-                let _gen = self.link_loader.cancel().await;
+                let gen = self.link_loader.cancel().await;
+                let ensure_current = || {
+                    if self.link_loader.current_generation() == gen {
+                        Ok(())
+                    } else {
+                        Err(RustStreamError::ErrorLoading("playback cancelled".into()))
+                    }
+                };
 
                 {
                     let mut st = self.state.write().await;
@@ -335,8 +382,11 @@ impl AppController {
                         .await;
                 }
 
+                ensure_current()?;
                 if collected_links.is_empty() {
-                    self.state.write().await.loading = false;
+                    let mut st = self.state.write().await;
+                    st.loading = false;
+                    self.emit_state(&st);
                     return Err(RustStreamError::NotFound("no playable links".into()));
                 }
 
@@ -347,6 +397,8 @@ impl AppController {
                     (
                         resume
                             .filter(|r| r.episode_data == data)
+                            // Watched to the end: start over instead of resuming at the credits.
+                            .filter(|r| r.duration_ms == 0 || r.position_ms < r.duration_ms / 100 * 95)
                             .map(|r| r.position_ms)
                             .filter(|&ms| ms > 5_000)
                             .unwrap_or(0),
@@ -360,6 +412,7 @@ impl AppController {
                 let mut last_err = None;
                 let mut loaded = false;
                 for link in &collected_links {
+                    ensure_current()?;
                     if !is_supported_link(link) {
                         last_err = Some(RustStreamError::Unsupported("unsupported stream format".into()));
                         errored_set.insert(link.url.clone());
@@ -391,6 +444,7 @@ impl AppController {
                         }
                     }
                 }
+                ensure_current()?;
                 if !loaded {
                     self.link_loader.cache.invalidate(&provider, &data).await;
                     let mut st = self.state.write().await;
@@ -414,8 +468,10 @@ impl AppController {
                 };
                 let _ = self.player.send(PlayerCommand::SetResize(resize)).await;
                 let _ = self.player.send(PlayerCommand::SetSubtitleFontSize(settings.sub_font_size)).await;
+                let _ = self.player.send(PlayerCommand::SetSubtitleDelayMs(0)).await;
                 let playback = self.player.state().await;
                 let mut st = self.state.write().await;
+                st.sub_delay_ms = 0;
                 st.links = collected_links;
                 st.subtitles = collected_subs;
                 st.errored_links = errored_set.into_iter().collect();
@@ -440,7 +496,10 @@ impl AppController {
             }
             AppEvent::SeekPlayback { position_ms } => {
                 self.player.send(PlayerCommand::SeekMs(position_ms)).await?;
-                self.state.write().await.playback = self.player.state().await;
+                let mut playback = self.player.state().await;
+                // The player seeks in the background and still reports the old position here.
+                playback.position_ms = position_ms;
+                self.state.write().await.playback = playback;
             }
             AppEvent::SetVolume { volume } => {
                 self.player.send(PlayerCommand::SetVolume(volume)).await?;
@@ -450,11 +509,14 @@ impl AppController {
                 self.player.send(PlayerCommand::SetSpeed(speed.clamp(0.1, 2.0))).await?;
                 self.state.write().await.playback = self.player.state().await;
             }
-            AppEvent::CycleAudio => {
-                self.player.send(PlayerCommand::CycleAudio).await?;
+            AppEvent::SelectAudioTrack { id } => {
+                self.player.send(PlayerCommand::SetAudioTrack(id)).await?;
             }
-            AppEvent::CycleSubtitle => {
-                self.player.send(PlayerCommand::CycleSubtitle).await?;
+            AppEvent::SelectSubtitleTrack { id } => {
+                self.player.send(PlayerCommand::SetSubtitleTrack(id)).await?;
+            }
+            AppEvent::SelectVideoTrack { id } => {
+                self.player.send(PlayerCommand::SetVideoTrack(id)).await?;
             }
             AppEvent::CycleResize => {
                 let mut settings = self.state.read().await.settings.clone();
@@ -473,34 +535,40 @@ impl AppController {
                 self.state.write().await.settings = settings;
             }
             AppEvent::AdjustSubDelay { delta_ms } => {
-                let mut settings = self.state.read().await.settings.clone();
-                settings.sub_delay_ms = (settings.sub_delay_ms + delta_ms).clamp(-30_000, 30_000);
-                self.player
-                    .send(PlayerCommand::SetSubtitleDelayMs(settings.sub_delay_ms))
-                    .await?;
-                self.storage.save_settings(&settings)?;
-                self.state.write().await.settings = settings;
+                let mut st = self.state.write().await;
+                let delay = (st.sub_delay_ms + delta_ms).clamp(-30_000, 30_000);
+                self.player.send(PlayerCommand::SetSubtitleDelayMs(delay)).await?;
+                st.sub_delay_ms = delay;
             }
-            AppEvent::SelectLink { index } => {
-                let (link, subs, pos_ms) = {
+            AppEvent::SelectLink { index, subtitle_id } => {
+                let (link, subs, pos_ms, old_tracks) = {
                     let st = self.state.read().await;
                     let l = st
                         .links
                         .get(index)
                         .cloned()
                         .ok_or_else(|| RustStreamError::NotFound("link index out of range".into()))?;
-                    (l, st.subtitles.clone(), st.playback.position_ms)
+                    (l, st.subtitles.clone(), st.playback.position_ms, st.playback.tracks.clone())
                 };
+                validate_media_url(&link.url, self.playing_allows_lan().await).await?;
                 self.player
                     .load_with_options(&link, &subs, LoadOptions { start_ms: pos_ms })
                     .await?;
+                // Track ids belong to one source, so look the subtitle up again in the new one.
+                let new_id = match subtitle_id {
+                    Some(id) => matching_subtitle(&old_tracks, id, &self.player.state().await.tracks),
+                    None => None,
+                };
+                if new_id.is_some() || subtitle_id.is_none() {
+                    let _ = self.player.send(PlayerCommand::SetSubtitleTrack(new_id)).await;
+                }
                 self.state.write().await.playback = self.player.state().await;
             }
             AppEvent::SkipLoading => {
                 self.skip_notify.notify_waiters();
             }
             AppEvent::FailoverNext => {
-                let (links, subs, mut errored, pos_ms, active_provider) = {
+                let (links, subs, mut errored, pos_ms) = {
                     let st = self.state.read().await;
                     let mut err_set: HashSet<String> = st.errored_links.iter().cloned().collect();
                     if let Some(ref cur) = st.playback.active_url {
@@ -511,14 +579,9 @@ impl AppController {
                         st.subtitles.clone(),
                         err_set,
                         st.playback.position_ms,
-                        st.active_provider.clone(),
                     )
                 };
-                let allow_lan = if let Some(ref p) = active_provider {
-                    self.holder.get_provider(p).await.is_some_and(|a| a.allow_lan())
-                } else {
-                    false
-                };
+                let allow_lan = self.playing_allows_lan().await;
                 let ranked = rank_links(links, &errored, 0);
                 let mut loaded = false;
                 let mut last_err = None;
@@ -642,18 +705,21 @@ impl AppController {
                 }
                 let mut repos = self.state.read().await.repos.clone();
                 if !repos.contains(&url) {
-                    repos.push(url);
+                    repos.push(url.clone());
                 }
                 let repos_json =
                     serde_json::to_string(&repos).map_err(|e| RustStreamError::Parse(e.to_string()))?;
                 self.storage.set_setting("repos", &repos_json)?;
                 let mut st = self.state.write().await;
                 st.repos = repos;
-                for entry in entries {
+                for mut entry in entries {
+                    entry.repo = url.clone();
                     if let Some(existing) = st
                         .available_plugins
                         .iter_mut()
-                        .find(|p| p.internal_name == entry.internal_name && p.url == entry.url)
+                        .find(|p| {
+                            p.internal_name == entry.internal_name && p.url == entry.url && p.repo == entry.repo
+                        })
                     {
                         *existing = entry;
                     } else {
@@ -669,9 +735,7 @@ impl AppController {
                 self.storage.set_setting("repos", &repos_json)?;
                 let mut st = self.state.write().await;
                 st.repos = repos;
-                if st.repos.is_empty() {
-                    st.available_plugins.clear();
-                }
+                st.available_plugins.retain(|p| p.repo != url);
             }
             AppEvent::InstallPlugin {
                 internal_name,
@@ -726,25 +790,13 @@ impl AppController {
                     let plugin = Cs3Plugin::from_path(&internal_name, &path, bridge).await?;
                     self.register_provider(Arc::new(plugin)).await;
                 } else {
-                    mgr.install_bytes_verified(&internal_name, &bytes, &expected_sha256)?;
-                    let mut perms = entry.permissions.clone();
-                    let mut policy = HostHttpPolicy::from_permissions(&perms);
-                    let mut plugin = WasmPlugin::from_bytes_with_policy(&bytes, self.http.clone(), policy)?;
-                    if perms.allowed_domains.is_empty() {
-                        let main_url = plugin.info().main_url;
-                        let host = main_url
-                            .strip_prefix("https://")
-                            .or_else(|| main_url.strip_prefix("http://"))
-                            .and_then(|rest| rest.split('/').next())
-                            .and_then(|authority| authority.split(':').next())
-                            .filter(|h| !h.is_empty());
-                        if let Some(host) = host {
-                            perms.allowed_domains.push(host.to_string());
-                            policy = HostHttpPolicy::from_permissions(&perms);
-                            plugin = WasmPlugin::from_bytes_with_policy(&bytes, self.http.clone(), policy)?;
-                        }
-                    }
-                    mgr.save_permissions(&internal_name, &perms)?;
+                    // Load it before writing, so a broken update never replaces a working plugin.
+                    verify_sha256(&bytes, &expected_sha256)?;
+                    let policy = HostHttpPolicy::from_permissions(&entry.permissions);
+                    let plugin = WasmPlugin::from_bytes_with_policy(&bytes, self.http.clone(), policy)?
+                        .with_holder(Arc::new(self.holder.clone()));
+                    mgr.install_bytes(&internal_name, &bytes)?;
+                    mgr.save_permissions(&internal_name, &entry.permissions)?;
                     self.register_provider(Arc::new(plugin)).await;
                 }
                 self.state.write().await.installed_plugins = mgr.list_installed()?;
@@ -752,7 +804,7 @@ impl AppController {
             AppEvent::UninstallPlugin { internal_name } => {
                 let mgr = PluginManager::new(&self.plugins_dir)?;
                 // If internal_name is a .wasm stem whose ProviderInfo.name differs, unregister both.
-                let wasm_path = self.plugins_dir.join(format!("{internal_name}.wasm"));
+                let wasm_path = self.plugins_dir.join(format!("{}.wasm", safe_plugin_name(&internal_name)));
                 if let Ok(bytes) = std::fs::read(&wasm_path) {
                     if let Ok(p) = WasmPlugin::from_bytes(&bytes) {
                         let info_name = p.info().name;
@@ -797,7 +849,11 @@ impl AppController {
                 let bookmarks = self.storage.list_bookmarks(None)?;
                 let history = self.storage.list_history(50)?;
                 let downloads = self.downloads.list().await;
+                let settings = self.storage.load_settings();
+                let repos = load_repos(&self.storage)?;
                 let mut st = self.state.write().await;
+                st.settings = settings;
+                st.repos = repos;
                 st.bookmarks = bookmarks;
                 st.history = history;
                 st.downloads = downloads;
@@ -860,7 +916,7 @@ impl AppController {
                     .unwrap_or_else(|| self.plugins_dir.parent().unwrap_or(&self.plugins_dir).join("downloads"));
                 let safe_name: String = filename
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                    .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
                     .collect();
                 let dest = base_dir.join(if safe_name.is_empty() { "video.mp4".to_string() } else { safe_name });
                 self.downloads
@@ -875,12 +931,45 @@ impl AppController {
         Ok(snapshot)
     }
 
+    /// Whether the provider of the open title may use private/LAN addresses.
+    async fn playing_allows_lan(&self) -> bool {
+        let name = self.state.read().await.detail.as_ref().map(|d| d.api_name.clone());
+        match name {
+            Some(n) => self.holder.get_provider(&n).await.is_some_and(|p| p.allow_lan()),
+            None => false,
+        }
+    }
+
     async fn get_provider(&self, name: &str) -> Result<Arc<dyn MainApi>, RustStreamError> {
         self.holder
             .get_provider(name)
             .await
             .ok_or_else(|| RustStreamError::NotFound(format!("provider `{name}` not found")))
     }
+}
+
+fn fill_api_name(items: &mut [SearchResponse], provider: &str) {
+    for item in items.iter_mut().filter(|i| i.api_name.is_empty()) {
+        item.api_name = provider.to_string();
+    }
+}
+
+/// Find the subtitle track of a new source that corresponds to track `id` of the old one.
+fn matching_subtitle(old: &[MediaTrack], id: i64, new: &[MediaTrack]) -> Option<i64> {
+    let wanted = old.iter().find(|t| t.track_type == "sub" && t.id == id)?;
+    let same = |t: &&MediaTrack| {
+        t.track_type == "sub" && t.lang == wanted.lang && t.title == wanted.title && t.external == wanted.external
+    };
+    // Several tracks can carry the same name: keep the position among them.
+    let nth = old.iter().filter(same).position(|t| t.id == id)?;
+    new.iter().filter(same).nth(nth).or_else(|| new.iter().find(same)).map(|t| t.id)
+}
+
+fn load_repos(storage: &Storage) -> Result<Vec<String>, RustStreamError> {
+    Ok(storage
+        .get_setting("repos")?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
 }
 
 fn unix_now() -> i64 {
@@ -914,6 +1003,7 @@ mod tests {
                 lang: "en".into(),
                 supported_types: vec![TvType::Movie],
                 has_main_page: true,
+                main_pages: Vec::new(),
             }
         }
         async fn get_main_page(&self, _page: u32, _req: &MainPageRequest) -> Result<HomePageResponse, RustStreamError> {
@@ -1252,6 +1342,9 @@ mod tests {
                         "/list1.json" => {
                             r#"[{"name":"P1","internalName":"p1","version":1,"url":"https://example.com/p1.wasm"}]"#.to_string()
                         }
+                        "/mirror.json" => format!(
+                            r#"{{"name":"M","manifestVersion":1,"pluginLists":["http://{addr}/list1.json"]}}"#
+                        ),
                         "/repo2.json" => format!(
                             r#"{{"name":"R2","manifestVersion":1,"pluginLists":["http://{addr}/list2.json"]}}"#
                         ),
@@ -1295,9 +1388,16 @@ mod tests {
         assert_eq!(s.repos, vec![r1.clone(), r2.clone()]);
         assert_eq!(s.available_plugins.len(), 2);
 
+        // A plugin listed by two repos stays until both are removed.
+        let mirror = format!("http://{addr}/mirror.json");
+        app.dispatch(AppEvent::AddRepo { url: mirror.clone() }).await.unwrap();
+        let s = app.dispatch(AppEvent::RemoveRepo { url: mirror }).await.unwrap();
+        assert!(s.available_plugins.iter().any(|p| p.internal_name == "p1"));
+
         let s = app.dispatch(AppEvent::RemoveRepo { url: r1 }).await.unwrap();
         assert_eq!(s.repos, vec![r2]);
-        assert_eq!(s.available_plugins.len(), 2);
+        assert_eq!(s.available_plugins.len(), 1);
+        assert_eq!(s.available_plugins[0].internal_name, "p2");
 
         let s = app.dispatch(AppEvent::RemoveRepo { url: s.repos[0].clone() }).await.unwrap();
         assert!(s.repos.is_empty());
@@ -1364,6 +1464,7 @@ mod tests {
                     lang: "en".into(),
                     supported_types: vec![TvType::Movie],
                     has_main_page: false,
+                    main_pages: Vec::new(),
                 }
             }
             async fn get_main_page(&self, _: u32, _: &MainPageRequest) -> Result<HomePageResponse, RustStreamError> {
@@ -1449,5 +1550,138 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("HLS/DASH"));
+    }
+
+    /// Counts loads and records the start position; `load_links` blocks until released.
+    struct SlowProvider(Arc<Notify>);
+
+    #[async_trait::async_trait]
+    impl MainApi for SlowProvider {
+        fn info(&self) -> ProviderInfo {
+            ProviderInfo { name: "Slow".into(), ..Default::default() }
+        }
+        async fn get_main_page(&self, _: u32, _: &MainPageRequest) -> Result<HomePageResponse, RustStreamError> {
+            Ok(HomePageResponse::default())
+        }
+        async fn search(&self, _: &str, _: u32) -> Result<Vec<SearchResponse>, RustStreamError> {
+            Ok(vec![SearchResponse { name: "Hit".into(), ..Default::default() }])
+        }
+        async fn load(&self, url: &str) -> Result<LoadResponse, RustStreamError> {
+            Ok(LoadResponse { url: url.into(), ..Default::default() })
+        }
+        async fn load_links(&self, _: &str) -> Result<Vec<ExtractorLink>, RustStreamError> {
+            self.0.notified().await;
+            Ok(vec![ExtractorLink::new("S", "720p", "https://1.1.1.1/a.mp4", false)])
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_while_links_load_does_not_start_playback_later() {
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let app = Arc::new(
+            AppController::new_with_deps(storage, Arc::new(InMemoryPlayer::default())).await.unwrap(),
+        );
+        app.register_provider(Arc::new(SlowProvider(Arc::clone(&release)))).await;
+        let app_c = Arc::clone(&app);
+        let play = tokio::spawn(async move {
+            app_c
+                .dispatch(AppEvent::PlayEpisode { provider: "Slow".into(), data: "ep".into() })
+                .await
+        });
+        while !app.state().await.loading {
+            tokio::task::yield_now().await;
+        }
+        app.dispatch(AppEvent::StopPlayback).await.unwrap();
+        release.notify_one();
+        assert!(play.await.unwrap().is_err());
+        let s = app.dispatch(AppEvent::SyncPlayback).await.unwrap();
+        assert!(s.playback.active_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn plugin_without_api_name_still_opens_and_finished_episode_restarts() {
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let app = AppController::new_with_deps(storage, Arc::new(InMemoryPlayer::default()))
+            .await
+            .unwrap();
+        app.register_provider(Arc::new(SlowProvider(Arc::clone(&release)))).await;
+
+        let s = app.dispatch(AppEvent::Search { query: "x".into(), page: 1 }).await.unwrap();
+        assert_eq!(s.search_results[0].api_name, "Slow");
+        let s = app
+            .dispatch(AppEvent::LoadDetail { provider: "Slow".into(), url: "u".into() })
+            .await
+            .unwrap();
+        assert_eq!(s.detail.unwrap().api_name, "Slow");
+
+        release.notify_one();
+        for (saved, expected) in [(50_000, 50_000), (99_000, 0)] {
+            app.dispatch(AppEvent::SaveResume {
+                media_url: "u".into(),
+                episode_data: "ep".into(),
+                position_ms: saved,
+                duration_ms: 100_000,
+            })
+            .await
+            .unwrap();
+            let s = app
+                .dispatch(AppEvent::PlayEpisode { provider: "Slow".into(), data: "ep".into() })
+                .await
+                .unwrap();
+            assert_eq!(s.playback.position_ms, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn select_link_rejects_private_addresses() {
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let app = AppController::new_with_deps(storage, Arc::new(InMemoryPlayer::default()))
+            .await
+            .unwrap();
+        app.state.write().await.links =
+            vec![ExtractorLink::new("S", "720p", "http://192.168.1.1/a.mp4", false)];
+        assert!(app.dispatch(AppEvent::SelectLink { index: 0, subtitle_id: None }).await.is_err());
+    }
+
+    #[test]
+    fn subtitle_choice_is_found_again_in_another_source() {
+        let sub = |id, lang: &str, external| MediaTrack {
+            id,
+            track_type: "sub".into(),
+            title: None,
+            lang: Some(lang.into()),
+            codec: None,
+            width: None,
+            height: None,
+            channels: None,
+            selected: false,
+            external,
+        };
+        let old = [sub(1, "en", true), sub(2, "en", true), sub(3, "fr", true)];
+        // The new source has one built-in subtitle, which shifts every id.
+        let new = [sub(1, "en", false), sub(2, "en", true), sub(3, "en", true), sub(4, "fr", true)];
+        assert_eq!(matching_subtitle(&old, 2, &new), Some(3));
+        assert_eq!(matching_subtitle(&old, 3, &new), Some(4));
+        assert_eq!(matching_subtitle(&old, 3, &new[..2]), None);
+    }
+
+    #[tokio::test]
+    async fn subtitle_delay_is_reset_for_the_next_episode() {
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let app = AppController::new_with_deps(storage, Arc::new(InMemoryPlayer::default()))
+            .await
+            .unwrap();
+        app.register_provider(Arc::new(SlowProvider(Arc::clone(&release)))).await;
+        let s = app.dispatch(AppEvent::AdjustSubDelay { delta_ms: -2_000 }).await.unwrap();
+        assert_eq!(s.sub_delay_ms, -2_000);
+        release.notify_one();
+        let s = app
+            .dispatch(AppEvent::PlayEpisode { provider: "Slow".into(), data: "ep".into() })
+            .await
+            .unwrap();
+        assert_eq!(s.sub_delay_ms, 0);
     }
 }

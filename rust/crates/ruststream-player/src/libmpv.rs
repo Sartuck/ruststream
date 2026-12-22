@@ -11,7 +11,10 @@ use ruststream_core::error::RustStreamError;
 use ruststream_core::models::{ExtractorLink, SubtitleFile};
 use tokio::sync::broadcast;
 
-use crate::{validate_header_kv, LoadOptions, PlaybackState, PlayerBackend, PlayerCommand, PlayerEvent};
+use crate::{
+    validate_header_kv, LoadOptions, MediaTrack, PlaybackState, PlayerBackend, PlayerCommand,
+    PlayerEvent, VideoChapter,
+};
 
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
@@ -74,6 +77,9 @@ struct MpvApi {
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     mpv_get_property:
         unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    mpv_get_property_string:
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    mpv_free: unsafe extern "C" fn(*mut c_void),
     mpv_wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *const MpvEvent,
     mpv_terminate_destroy: unsafe extern "C" fn(*mut c_void),
     mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -121,6 +127,11 @@ impl MpvApi {
             mpv_get_property,
             unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int
         );
+        let mpv_get_property_string = sym!(
+            mpv_get_property_string,
+            unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char
+        );
+        let mpv_free = sym!(mpv_free, unsafe extern "C" fn(*mut c_void));
         let mpv_wait_event = sym!(
             mpv_wait_event,
             unsafe extern "C" fn(*mut c_void, c_double) -> *const MpvEvent
@@ -152,6 +163,8 @@ impl MpvApi {
             mpv_command,
             mpv_set_property_string,
             mpv_get_property,
+            mpv_get_property_string,
+            mpv_free,
             mpv_wait_event,
             mpv_terminate_destroy,
             mpv_error_string,
@@ -267,6 +280,83 @@ impl MpvHandle {
             None
         }
     }
+
+    fn get_string(&self, name: &str) -> Option<String> {
+        let k = cstr(name).ok()?;
+        let ptr = unsafe { (self.api.mpv_get_property_string)(self.ctx, k.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { (self.api.mpv_free)(ptr.cast()) };
+        Some(s)
+    }
+}
+
+pub(crate) fn parse_chapter_list(json: &str, duration_ms: u64) -> Vec<VideoChapter> {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+    let raw: Vec<(String, u64)> = items
+        .into_iter()
+        .filter_map(|v| {
+            let time_s = v.get("time")?.as_f64()?.max(0.0);
+            let title = v
+                .get("title")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            Some((title, (time_s * 1000.0) as u64))
+        })
+        .collect();
+    raw.iter()
+        .enumerate()
+        .map(|(i, (title, start_ms))| {
+            let end_ms = raw
+                .get(i + 1)
+                .map(|(_, next)| *next)
+                .unwrap_or(duration_ms.max(*start_ms));
+            VideoChapter {
+                title: title.clone(),
+                start_ms: *start_ms,
+                end_ms,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn parse_track_list(json: &str) -> Vec<MediaTrack> {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| {
+            let id = v.get("id")?.as_i64()?;
+            let track_type = v.get("type")?.as_str()?.to_string();
+            let str_field = |k: &str| {
+                v.get(k)
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
+            let u32_field = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|n| n as u32);
+            Some(MediaTrack {
+                id,
+                track_type,
+                title: str_field("title"),
+                lang: str_field("lang"),
+                codec: str_field("codec"),
+                width: u32_field("demux-w"),
+                height: u32_field("demux-h"),
+                channels: u32_field("demux-channel-count"),
+                selected: v.get("selected").and_then(|x| x.as_bool()).unwrap_or(false),
+                external: v.get("external").and_then(|x| x.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
 struct EventCtx(*mut c_void);
@@ -689,7 +779,14 @@ impl PlayerBackend for LibmpvBackend {
                 .lock()
                 .map_err(|_| RustStreamError::ErrorLoading("libmpv lock poisoned".into()))?;
             for sub in &subtitles {
-                if let Err(e) = h.command(&["sub-add", &sub.url]) {
+                let lang = sub.lang.trim();
+                let title = if lang.is_empty() { "External" } else { lang };
+                let res = if lang.is_empty() {
+                    h.command(&["sub-add", &sub.url, "auto", title])
+                } else {
+                    h.command(&["sub-add", &sub.url, "auto", title, lang])
+                };
+                if let Err(e) = res {
                     eprintln!("subtitle load warning: {e}");
                 }
             }
@@ -766,8 +863,18 @@ impl PlayerBackend for LibmpvBackend {
                     };
                     let _ = h.set_property("hwdec", val);
                 }
-                PlayerCommand::CycleAudio => h.command(&["cycle", "aid"])?,
-                PlayerCommand::CycleSubtitle => h.command(&["cycle", "sid"])?,
+                PlayerCommand::SetAudioTrack(id) => {
+                    let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
+                    h.set_property("aid", &val)?;
+                }
+                PlayerCommand::SetSubtitleTrack(id) => {
+                    let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
+                    h.set_property("sid", &val)?;
+                }
+                PlayerCommand::SetVideoTrack(id) => {
+                    let val = id.map(|i| i.to_string()).unwrap_or_else(|| "auto".into());
+                    h.set_property("vid", &val)?;
+                }
                 PlayerCommand::Stop => {
                     h.command(&["stop"])?;
                     let _ = h.set_property("force-window", "no");
@@ -798,11 +905,20 @@ impl PlayerBackend for LibmpvBackend {
             let buffered_ms = ((pos_s + cache_dur_s) * 1000.0) as u64;
             let video_width = h.get_double("width").unwrap_or(0.0).max(0.0) as u32;
             let video_height = h.get_double("height").unwrap_or(0.0).max(0.0) as u32;
+            let duration_ms = (dur_s * 1000.0) as u64;
+            let tracks = h
+                .get_string("track-list")
+                .map(|j| parse_track_list(&j))
+                .unwrap_or_default();
+            let chapters = h
+                .get_string("chapter-list")
+                .map(|j| parse_chapter_list(&j, duration_ms))
+                .unwrap_or_default();
             let last_error = last_err.lock().ok().and_then(|g| g.clone());
             PlaybackState {
                 is_playing: h.active_url.is_some() && !paused,
                 position_ms: (pos_s * 1000.0) as u64,
-                duration_ms: (dur_s * 1000.0) as u64,
+                duration_ms,
                 volume: vol,
                 speed,
                 active_url: h.active_url.clone(),
@@ -812,6 +928,8 @@ impl PlayerBackend for LibmpvBackend {
                 buffered_ms,
                 video_width,
                 video_height,
+                tracks,
+                chapters,
             }
         })
         .await
@@ -850,5 +968,35 @@ mod tests {
 
         link.headers.insert("X-Bad".into(), "foo\r\nbar".into());
         assert!(prepare_load_properties(&link).is_err());
+    }
+
+    #[test]
+    fn parse_track_list_extracts_video_audio_and_sub_tracks() {
+        let json = r#"[
+            {"id":1,"type":"video","codec":"h264","demux-w":1920,"demux-h":1080,"selected":true},
+            {"id":1,"type":"audio","lang":"jpn","codec":"aac","demux-channel-count":2,"selected":true},
+            {"id":2,"type":"sub","lang":"eng","title":"English","external":true,"selected":false}
+        ]"#;
+        let tracks = parse_track_list(json);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].width, Some(1920));
+        assert_eq!(tracks[1].lang.as_deref(), Some("jpn"));
+        assert_eq!(tracks[1].channels, Some(2));
+        assert!(tracks[2].external);
+        assert!(!tracks[2].selected);
+    }
+
+    #[test]
+    fn parse_chapter_list_computes_start_and_end_ms() {
+        let json = r#"[
+            {"title":"Opening","time":90.0},
+            {"title":"Episode","time":180.0}
+        ]"#;
+        let chapters = parse_chapter_list(json, 1440_000);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "Opening");
+        assert_eq!(chapters[0].start_ms, 90_000);
+        assert_eq!(chapters[0].end_ms, 180_000);
+        assert_eq!(chapters[1].end_ms, 1440_000);
     }
 }

@@ -10,3 +10,4 @@ ruststream-core = { path = "../ruststream-core" }
 ruststream-http = { path = "../ruststream-http" }
 serde.workspace = true
 serde_json.workspace = true
+url.workspace = true

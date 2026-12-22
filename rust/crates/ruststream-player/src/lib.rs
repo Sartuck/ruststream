@@ -8,6 +8,29 @@ use tokio::sync::{broadcast, RwLock};
 pub mod libmpv;
 pub use libmpv::LibmpvBackend;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTrack {
+    pub id: i64,
+    pub track_type: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub channels: Option<u32>,
+    pub selected: bool,
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoChapter {
+    pub title: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackState {
@@ -29,6 +52,10 @@ pub struct PlaybackState {
     pub video_width: u32,
     #[serde(default)]
     pub video_height: u32,
+    #[serde(default)]
+    pub tracks: Vec<MediaTrack>,
+    #[serde(default)]
+    pub chapters: Vec<VideoChapter>,
 }
 
 impl Default for PlaybackState {
@@ -46,6 +73,8 @@ impl Default for PlaybackState {
             buffered_ms: 0,
             video_width: 0,
             video_height: 0,
+            tracks: Vec::new(),
+            chapters: Vec::new(),
         }
     }
 }
@@ -70,8 +99,9 @@ pub enum PlayerCommand {
     SetSubtitleMarginY(i32),
     SetCompressor(bool),
     SetHwdec(bool),
-    CycleAudio,
-    CycleSubtitle,
+    SetAudioTrack(Option<i64>),
+    SetSubtitleTrack(Option<i64>),
+    SetVideoTrack(Option<i64>),
     Stop,
 }
 
@@ -223,11 +253,14 @@ impl PlayerBackend for ExternalMpvBackend {
             | PlayerCommand::SetSubtitleMarginY(_)
             | PlayerCommand::SetCompressor(_)
             | PlayerCommand::SetHwdec(_)
-            | PlayerCommand::CycleAudio
-            | PlayerCommand::CycleSubtitle => {}
+            | PlayerCommand::SetAudioTrack(_)
+            | PlayerCommand::SetSubtitleTrack(_)
+            | PlayerCommand::SetVideoTrack(_) => {}
             PlayerCommand::Stop => {
                 st.is_playing = false;
                 st.active_url = None;
+                // `load` locks child, then state; release state first so the two cannot deadlock.
+                drop(st);
                 if let Some(mut old) = self.child.write().await.take() {
                     let _ = old.kill().await;
                 }
@@ -291,8 +324,9 @@ impl PlayerBackend for InMemoryPlayer {
             | PlayerCommand::SetSubtitleMarginY(_)
             | PlayerCommand::SetCompressor(_)
             | PlayerCommand::SetHwdec(_)
-            | PlayerCommand::CycleAudio
-            | PlayerCommand::CycleSubtitle => {}
+            | PlayerCommand::SetAudioTrack(_)
+            | PlayerCommand::SetSubtitleTrack(_)
+            | PlayerCommand::SetVideoTrack(_) => {}
             PlayerCommand::Stop => {
                 st.is_playing = false;
                 st.active_url = None;

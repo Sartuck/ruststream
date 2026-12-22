@@ -29,7 +29,6 @@ use wasmtime::{
 
 pub const ABI_VERSION: u32 = 2;
 pub const MAX_GUEST_IO_BYTES: usize = 8 * 1024 * 1024;
-pub const DEFAULT_FUEL_YIELD_INTERVAL: u64 = 50_000;
 pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(15);
 pub const DEFAULT_LOAD_LINKS_DEADLINE: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
@@ -69,6 +68,9 @@ pub struct PluginEntry {
     pub icon_url: Option<String>,
     pub status: i32,
     pub permissions: PluginPermissions,
+    /// Repository this entry was fetched from; set by the app, never by the manifest.
+    #[serde(skip_deserializing, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
 }
 
 /// Compute lowercase hex SHA-256 digest of a byte slice.
@@ -79,6 +81,31 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+/// Check plugin bytes against the digest from the plugin manifest.
+pub fn verify_sha256(bytes: &[u8], expected_sha256: &str) -> Result<(), RustStreamError> {
+    let expected = expected_sha256.trim();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RustStreamError::ErrorLoading(
+            "invalid or missing sha256 digest in plugin manifest".into(),
+        ));
+    }
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(RustStreamError::ErrorLoading(format!(
+            "plugin sha256 mismatch: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// File stem used on disk for a plugin's `internal_name`.
+pub fn safe_plugin_name(internal_name: &str) -> String {
+    internal_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
 }
 
 /// Normalize a GitHub repo URL (e.g. `https://github.com/owner/repo`) into raw `repo.json` candidate URLs.
@@ -213,6 +240,11 @@ impl PluginManager {
 
     /// Install raw plugin bytes without hash verification (for local dev/testing only).
     pub fn install_bytes(&self, internal_name: &str, bytes: &[u8]) -> Result<PathBuf, RustStreamError> {
+        if safe_plugin_name(internal_name).is_empty() {
+            return Err(RustStreamError::ErrorLoading(format!(
+                "plugin name `{internal_name}` has no usable characters (a-z, 0-9, _, -)"
+            )));
+        }
         let path = self.plugin_path_ext(internal_name, "wasm");
         std::fs::write(&path, bytes)
             .map_err(|e| RustStreamError::ErrorLoading(format!("write plugin: {e}")))?;
@@ -226,18 +258,7 @@ impl PluginManager {
         bytes: &[u8],
         expected_sha256: &str,
     ) -> Result<PathBuf, RustStreamError> {
-        let expected = expected_sha256.trim();
-        if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(RustStreamError::ErrorLoading(
-                "invalid or missing sha256 digest in plugin manifest".into(),
-            ));
-        }
-        let actual = sha256_hex(bytes);
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(RustStreamError::ErrorLoading(format!(
-                "plugin sha256 mismatch: expected {expected}, got {actual}"
-            )));
-        }
+        verify_sha256(bytes, expected_sha256)?;
         self.install_bytes(internal_name, bytes)
     }
 
@@ -253,18 +274,7 @@ impl PluginManager {
                 ".cs3 plugins are only supported on Android".into(),
             ));
         }
-        let expected = expected_sha256.trim();
-        if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(RustStreamError::ErrorLoading(
-                "invalid or missing sha256 digest in plugin manifest".into(),
-            ));
-        }
-        let actual = sha256_hex(bytes);
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(RustStreamError::ErrorLoading(format!(
-                "plugin sha256 mismatch: expected {expected}, got {actual}"
-            )));
-        }
+        verify_sha256(bytes, expected_sha256)?;
         let path = self.plugin_path_ext(internal_name, "cs3");
         std::fs::write(&path, bytes)
             .map_err(|e| RustStreamError::ErrorLoading(format!("write cs3 plugin: {e}")))?;
@@ -320,7 +330,7 @@ impl PluginManager {
         Ok(names)
     }
 
-    pub fn load_all(&self) -> Result<Vec<Arc<dyn MainApi>>, RustStreamError> {
+    pub fn load_all(&self, holder: &ApiHolder) -> Result<Vec<Arc<dyn MainApi>>, RustStreamError> {
         let mut out: Vec<Arc<dyn MainApi>> = Vec::new();
         for name in self.list_installed()? {
             let wasm_path = self.plugin_path_ext(&name, "wasm");
@@ -334,7 +344,7 @@ impl PluginManager {
                     let http = HttpClient::new(HttpConfig::default())?;
                     WasmPlugin::from_bytes_with_policy(&bytes, http, policy)
                 }) {
-                Ok(plugin) => out.push(Arc::new(plugin)),
+                Ok(plugin) => out.push(Arc::new(plugin.with_holder(Arc::new(holder.clone())))),
                 Err(e) => eprintln!("skipping plugin `{name}`: {e}"),
             }
         }
@@ -362,11 +372,7 @@ impl PluginManager {
     }
 
     fn plugin_path_ext(&self, internal_name: &str, ext: &str) -> PathBuf {
-        let safe: String = internal_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        self.dir.join(format!("{safe}.{ext}"))
+        self.dir.join(format!("{}.{ext}", safe_plugin_name(internal_name)))
     }
 }
 
@@ -664,7 +670,8 @@ async fn execute_host_http(
             buf.extend_from_slice(&chunk);
         }
 
-        return String::from_utf8(buf).map_err(|e| RustStreamError::Parse(e.to_string()));
+        // Pages with a few bad or legacy-encoded bytes are still usable.
+        return Ok(String::from_utf8_lossy(&buf).into_owned());
     }
 
     Err(RustStreamError::Network("too many redirects".into()))
@@ -677,6 +684,30 @@ struct HostData {
     link_sink: Option<LinkSink>,
     holder: Option<Arc<ApiHolder>>,
     extractor_depth: u8,
+}
+
+/// Advances the engine epoch so running guests yield and deadlines can fire. Stops when dropped,
+/// including when the call it belongs to is cancelled.
+struct EpochTicker(Arc<std::sync::atomic::AtomicBool>);
+
+impl EpochTicker {
+    fn start(engine: &Engine) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop_bg, engine) = (Arc::clone(&stop), engine.clone());
+        std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                engine.increment_epoch();
+            }
+        });
+        Self(stop)
+    }
+}
+
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 struct WasmState {
@@ -894,19 +925,18 @@ impl WasmPlugin {
         challenge_solver: Arc<dyn ChallengeSolver>,
     ) -> Result<Self, RustStreamError> {
         let mut config = Config::new();
-        config.async_support(true);
         config.epoch_interruption(true);
         let engine = Engine::new(&config)
             .map_err(|e| RustStreamError::ErrorLoading(format!("wasm engine: {e}")))?;
         let module = Module::new(&engine, bytes)
             .map_err(|e| RustStreamError::ErrorLoading(format!("compile wasm: {e}")))?;
-        let (info, state) = Self::build_initial_state(
-            &engine,
-            &module,
-            policy.clone(),
-            Arc::clone(&challenge_solver),
+        let _ticker = EpochTicker::start(&engine);
+        let (info, state) = tokio::time::timeout(
+            DEFAULT_CALL_DEADLINE,
+            Self::build_initial_state(&engine, &module, policy.clone(), Arc::clone(&challenge_solver)),
         )
-        .await?;
+        .await
+        .map_err(|_| RustStreamError::ErrorLoading("plugin start-up deadline exceeded".into()))??;
         Ok(Self {
             info,
             engine,
@@ -1306,9 +1336,9 @@ impl WasmPlugin {
             .instance
             .get_typed_func::<(), i64>(&mut state.store, "rs_info")
             .map_err(|e| RustStreamError::ErrorLoading(format!("wasm missing `rs_info`: {e}")))?;
-        let packed = tokio::time::timeout(DEFAULT_CALL_DEADLINE, info_fn.call_async(&mut state.store, ()))
+        let packed = info_fn
+            .call_async(&mut state.store, ())
             .await
-            .map_err(|_| RustStreamError::ErrorLoading("rs_info deadline exceeded".into()))?
             .map_err(|e| RustStreamError::ErrorLoading(format!("rs_info trap: {e}")))?;
         let info_json = read_packed(&state.memory, &state.store, packed)?;
         maybe_dealloc(&mut state, packed).await;
@@ -1346,83 +1376,48 @@ impl WasmPlugin {
             self.holder.clone(),
         );
         let linker = Self::build_linker(&self.engine)?;
-        let instance = linker
-            .instantiate_async(&mut store, &self.module)
+        let _ticker = EpochTicker::start(&self.engine);
+        let call = async {
+            let instance = linker
+                .instantiate_async(&mut store, &self.module)
+                .await
+                .map_err(|e| RustStreamError::ErrorLoading(format!("instantiate wasm: {e}")))?;
+            let memory = instance
+                .get_memory(&mut store, "memory")
+                .ok_or_else(|| RustStreamError::ErrorLoading("wasm missing `memory` export".into()))?;
+            let alloc = instance
+                .get_typed_func::<i32, i32>(&mut store, "alloc")
+                .map_err(|e| RustStreamError::ErrorLoading(format!("wasm missing `alloc`: {e}")))?;
+            let args = write_request(&mut store, &memory, &alloc, &payload).await?;
+
+            if let Ok(stream_fn) =
+                instance.get_typed_func::<(i32, i32), i32>(&mut store, "rs_load_links_stream")
+            {
+                let rc = stream_fn
+                    .call_async(&mut store, args)
+                    .await
+                    .map_err(|e| RustStreamError::ErrorLoading(format!("rs_load_links_stream trap: {e}")))?;
+                if rc == 0 {
+                    return Err(RustStreamError::ErrorLoading("rs_load_links_stream returned failure".into()));
+                }
+                return Ok(None);
+            }
+
+            let packed = instance
+                .get_typed_func::<(i32, i32), i64>(&mut store, "rs_load_links")
+                .map_err(|e| RustStreamError::Unsupported(format!("wasm export `rs_load_links`: {e}")))?
+                .call_async(&mut store, args)
+                .await
+                .map_err(|e| RustStreamError::ErrorLoading(format!("rs_load_links trap: {e}")))?;
+            // The store is dropped after this call, so nothing needs a guest `dealloc`.
+            read_packed(&memory, &store, packed).map(Some)
+        };
+        let Some(out) = tokio::time::timeout(self.load_links_deadline, call)
             .await
-            .map_err(|e| RustStreamError::ErrorLoading(format!("instantiate wasm: {e}")))?;
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or_else(|| RustStreamError::ErrorLoading("wasm missing `memory` export".into()))?;
-        let alloc = instance
-            .get_typed_func::<i32, i32>(&mut store, "alloc")
-            .map_err(|e| RustStreamError::ErrorLoading(format!("wasm missing `alloc`: {e}")))?;
-        let dealloc = instance
-            .get_typed_func::<(i32, i32), ()>(&mut store, "dealloc")
-            .ok();
-
-        let len = i32::try_from(payload.len())
-            .map_err(|_| RustStreamError::ErrorLoading("request payload exceeds i32::MAX".into()))?;
-        let ptr = alloc
-            .call_async(&mut store, len)
-            .await
-            .map_err(|e| RustStreamError::ErrorLoading(format!("alloc trap: {e}")))?;
-        let ptr_usize = usize::try_from(ptr)
-            .map_err(|_| RustStreamError::ErrorLoading(format!("negative alloc ptr {ptr}")))?;
-        memory
-            .write(&mut store, ptr_usize, &payload)
-            .map_err(|e| RustStreamError::ErrorLoading(format!("wasm write: {e}")))?;
-
-        store.set_epoch_deadline(1);
-        let ticker_engine = self.engine.clone();
-        let ticker_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ticker_stop_bg = ticker_stop.clone();
-        let ticker = std::thread::spawn(move || {
-            while !ticker_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
-                ticker_engine.increment_epoch();
-            }
-        });
-
-        let deadline = self
-            .load_links_deadline
-            .clamp(Duration::from_secs(5), Duration::from_secs(480));
-
-        if let Ok(stream_fn) = instance.get_typed_func::<(i32, i32), i32>(&mut store, "rs_load_links_stream") {
-            let call_res =
-                tokio::time::timeout(deadline, stream_fn.call_async(&mut store, (ptr, len))).await;
-            ticker_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = ticker.join();
-            let rc = call_res
-                .map_err(|_| RustStreamError::ErrorLoading("rs_load_links_stream deadline exceeded".into()))?
-                .map_err(|e| RustStreamError::ErrorLoading(format!("rs_load_links_stream trap: {e}")))?;
-            if let Some(ref d) = dealloc {
-                let _ = d.call_async(&mut store, (ptr, len)).await;
-            }
-            if rc == 0 {
-                return Err(RustStreamError::ErrorLoading("rs_load_links_stream returned failure".into()));
-            }
+            .map_err(|_| RustStreamError::ErrorLoading("rs_load_links deadline exceeded".into()))??
+        else {
             return Ok(());
-        }
-
-        let func = instance
-            .get_typed_func::<(i32, i32), i64>(&mut store, "rs_load_links")
-            .map_err(|e| RustStreamError::Unsupported(format!("wasm export `rs_load_links`: {e}")))?;
-        let call_res = tokio::time::timeout(deadline, func.call_async(&mut store, (ptr, len))).await;
-        ticker_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = ticker.join();
-        let packed = call_res
-            .map_err(|_| RustStreamError::ErrorLoading("rs_load_links deadline exceeded".into()))?
-            .map_err(|e| RustStreamError::ErrorLoading(format!("rs_load_links trap: {e}")))?;
-        if let Some(ref d) = dealloc {
-            let _ = d.call_async(&mut store, (ptr, len)).await;
-        }
-        let out = read_packed(&memory, &store, packed)?;
-        if let Some(ref d) = dealloc {
-            let (op, ol) = unpack_ptr_len(packed);
-            if let (Ok(op), Ok(ol)) = (i32::try_from(op), i32::try_from(ol)) {
-                let _ = d.call_async(&mut store, (op, ol)).await;
-            }
-        }
+        };
         if out.trim().is_empty() {
             return Err(RustStreamError::ErrorLoading(format!(
                 "plugin `{}` returned empty response",
@@ -1459,61 +1454,30 @@ impl WasmPlugin {
             .get_typed_func::<(i32, i32), i64>(&mut *store, export)
             .map_err(|e| RustStreamError::Unsupported(format!("wasm export `{export}`: {e}")))?;
 
-        let len = i32::try_from(payload.len())
-            .map_err(|_| RustStreamError::ErrorLoading("request payload exceeds i32::MAX".into()))?;
-        let ptr = alloc
-            .call_async(&mut *store, len)
-            .await
-            .map_err(|e| RustStreamError::ErrorLoading(format!("alloc trap: {e}")))?;
-        let ptr_usize = usize::try_from(ptr)
-            .map_err(|_| RustStreamError::ErrorLoading(format!("negative alloc ptr {ptr}")))?;
-        memory
-            .write(&mut *store, ptr_usize, &payload)
-            .map_err(|e| RustStreamError::ErrorLoading(format!("wasm write: {e}")))?;
-
         store.set_epoch_deadline(1);
-        let ticker_engine = self.engine.clone();
-        let ticker_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ticker_stop_bg = ticker_stop.clone();
-        let ticker = std::thread::spawn(move || {
-            while !ticker_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
-                ticker_engine.increment_epoch();
+        let _ticker = EpochTicker::start(&self.engine);
+        let call = async {
+            let args = write_request(store, memory, alloc, &payload).await?;
+            let packed = func
+                .call_async(&mut *store, args)
+                .await
+                .map_err(|e| RustStreamError::ErrorLoading(format!("{export} trap: {e}")))?;
+            if let Some(dealloc_fn) = dealloc {
+                let _ = dealloc_fn.call_async(&mut *store, args).await;
             }
-        });
-
-        let call_res = tokio::time::timeout(self.deadline, func.call_async(&mut *store, (ptr, len))).await;
-        ticker_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = ticker.join();
-
-        let packed = call_res
-            .map_err(|_| {
-                RustStreamError::ErrorLoading(format!("{export} deadline exceeded (trap/timeout)"))
-            })?
-            .map_err(|e| RustStreamError::ErrorLoading(format!("{export} trap: {e}")))?;
-
-        if let Some(ref dealloc_fn) = dealloc {
-            let _ = dealloc_fn.call_async(&mut *store, (ptr, len)).await;
-        }
-        let out = read_packed(memory, store, packed)?;
-        if let Some(ref dealloc_fn) = dealloc {
-            let (out_ptr, out_len) = unpack_ptr_len(packed);
-            if let (Ok(op), Ok(ol)) = (i32::try_from(out_ptr), i32::try_from(out_len)) {
-                let _ = dealloc_fn.call_async(&mut *store, (op, ol)).await;
+            let out = read_packed(memory, store, packed)?;
+            if let Some(dealloc_fn) = dealloc {
+                let (out_ptr, out_len) = unpack_ptr_len(packed);
+                if let (Ok(op), Ok(ol)) = (i32::try_from(out_ptr), i32::try_from(out_len)) {
+                    let _ = dealloc_fn.call_async(&mut *store, (op, ol)).await;
+                }
             }
-        }
+            Ok::<_, RustStreamError>(out)
+        };
+        let out = tokio::time::timeout(self.deadline, call).await.map_err(|_| {
+            RustStreamError::ErrorLoading(format!("{export} deadline exceeded (trap/timeout)"))
+        })??;
         if out.trim().is_empty() {
-            let missing_perms = {
-                let st = self.inner.try_lock();
-                st.map(|g| g.store.data().policy.allowed_domains.as_ref().is_some_and(|d| d.is_empty()))
-                    .unwrap_or(false)
-            };
-            if missing_perms {
-                return Err(RustStreamError::ErrorLoading(format!(
-                    "plugin `{}` has no network permissions; please reinstall it in Settings",
-                    self.info.name
-                )));
-            }
             return Err(RustStreamError::ErrorLoading(format!(
                 "plugin `{}` returned empty response",
                 self.info.name
@@ -1521,6 +1485,27 @@ impl WasmPlugin {
         }
         serde_json::from_str(&out).map_err(|e| RustStreamError::Parse(e.to_string()))
     }
+}
+
+/// Copy a request into guest memory; returns the `(ptr, len)` arguments for the export call.
+async fn write_request(
+    store: &mut Store<HostData>,
+    memory: &Memory,
+    alloc: &TypedFunc<i32, i32>,
+    payload: &[u8],
+) -> Result<(i32, i32), RustStreamError> {
+    let len = i32::try_from(payload.len())
+        .map_err(|_| RustStreamError::ErrorLoading("request payload exceeds i32::MAX".into()))?;
+    let ptr = alloc
+        .call_async(&mut *store, len)
+        .await
+        .map_err(|e| RustStreamError::ErrorLoading(format!("alloc trap: {e}")))?;
+    let ptr_usize = usize::try_from(ptr)
+        .map_err(|_| RustStreamError::ErrorLoading(format!("negative alloc ptr {ptr}")))?;
+    memory
+        .write(&mut *store, ptr_usize, payload)
+        .map_err(|e| RustStreamError::ErrorLoading(format!("wasm write: {e}")))?;
+    Ok((ptr, len))
 }
 
 fn unpack_ptr_len(packed: i64) -> (usize, usize) {
@@ -1732,7 +1717,7 @@ mod tests {
         let wasm = wat::parse_str(r#"(module (memory (export "memory") 1) (data (i32.const 0) "{\"name\":\"Local\",\"mainUrl\":\"https://l.test\",\"lang\":\"en\",\"supportedTypes\":[],\"hasMainPage\":false}") (func (export "alloc") (param i32) (result i32) (i32.const 1024)) (func (export "rs_info") (result i64) (i64.const 95)))"#).unwrap();
         mgr.install_bytes("Local", &wasm).unwrap();
         assert_eq!(mgr.list_installed().unwrap(), vec!["Local".to_string()]);
-        assert_eq!(mgr.load_all().unwrap().len(), 1);
+        assert_eq!(mgr.load_all(&ApiHolder::new()).unwrap().len(), 1);
 
         mgr.uninstall("Local").unwrap();
         assert!(mgr.list_installed().unwrap().is_empty());
@@ -1887,10 +1872,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        all(target_os = "windows", target_env = "msvc"),
-        ignore = "wasmtime 27 libcall longjmp aborts on rustc 1.100 windows-msvc"
-    )]
     async fn hostile_guest_infinite_loop_traps_on_fuel() {
         let info_json = r#"{"name":"Looper","mainUrl":"https://h.test","lang":"en","supportedTypes":["Movie"],"hasMainPage":false}"#;
         let wat_src = format!(
@@ -2181,7 +2162,7 @@ mod tests {
             },
         )
         .unwrap();
-        let loaded = mgr.load_all().unwrap();
+        let loaded = mgr.load_all(&ApiHolder::new()).unwrap();
         assert_eq!(loaded.len(), 1);
         let restored = mgr.load_permissions("PermTest").unwrap();
         assert_eq!(restored.allowed_domains, vec!["allowed.example"]);
@@ -2304,5 +2285,62 @@ mod tests {
         let ev2 = rx.recv().await.unwrap();
         assert!(matches!(ev1, LinkEvent::Link(ref l) if l.url == "https://cdn.test/v.mp4"));
         assert!(matches!(ev2, LinkEvent::Subtitle(ref s) if s.lang == "English"));
+    }
+
+    fn guest_with_search(imports: &str, body: &str) -> Vec<u8> {
+        let info = r#"{"name":"Guest","mainUrl":"https://h.test","lang":"en","supportedTypes":["Movie"],"hasMainPage":false}"#;
+        wat::parse_str(format!(
+            r#"(module {imports}
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{}")
+                (data (i32.const 3000) "https://1.1.1.1:81/")
+                (func (export "alloc") (param i32) (result i32) (i32.const 2048))
+                (func (export "rs_info") (result i64)
+                    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {})))
+                (func (export "rs_search") (param i32 i32) (result i64) {body}))"#,
+            info.replace('"', "\\\""),
+            info.len(),
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn guest_panic_is_an_error_not_a_crash() {
+        let plugin = WasmPlugin::from_bytes(&guest_with_search("", "unreachable")).unwrap();
+        assert!(plugin.search("x", 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deadline_during_host_http_is_an_error_not_a_crash() {
+        let wasm = guest_with_search(
+            r#"(import "env" "host_http_get" (func $get (param i32 i32) (result i64)))"#,
+            "(call $get (i32.const 3000) (i32.const 19))",
+        );
+        let plugin = WasmPlugin::from_bytes(&wasm)
+            .unwrap()
+            .with_deadline(Duration::from_millis(150));
+        assert!(plugin.search("x", 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn guest_that_loops_at_startup_is_rejected() {
+        let wasm = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "rs_info") (result i64) (loop $l (br $l)) (i64.const 0)))"#,
+        )
+        .unwrap();
+        let http = HttpClient::new(HttpConfig::default()).unwrap();
+        // Shorter than the built-in deadline: proves the guest yields and can be cancelled.
+        let load = WasmPlugin::from_bytes_async(&wasm, http, HostHttpPolicy::default());
+        assert!(tokio::time::timeout(Duration::from_millis(200), load).await.is_err());
+    }
+
+    #[test]
+    fn plugin_name_without_usable_characters_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("ruststream_name_test_{}", std::process::id()));
+        let mgr = PluginManager::new(&dir).unwrap();
+        assert!(mgr.install_bytes("\u{30a2}\u{30cb}\u{30e1}", b"x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
