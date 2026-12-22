@@ -76,7 +76,7 @@ struct BackupPayload {
     settings: HashMap<String, String>,
 }
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// SQLite-backed persistence for bookmarks, watch history, settings, credentials, and backups.
 pub struct Storage {
@@ -139,6 +139,27 @@ impl Storage {
                     payload TEXT NOT NULL
                 );
                 PRAGMA user_version = 1;",
+            )
+            .map_err(db_err)?;
+        }
+        if current < 2 {
+            // One position per episode instead of one per show.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE history_v2 (
+                    media_url TEXT NOT NULL,
+                    episode_data TEXT NOT NULL,
+                    position_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (media_url, episode_data)
+                );
+                INSERT INTO history_v2
+                    SELECT media_url, episode_data, position_ms, duration_ms, updated_at FROM history;
+                DROP TABLE history;
+                ALTER TABLE history_v2 RENAME TO history;
+                PRAGMA user_version = 2;
+                COMMIT;",
             )
             .map_err(db_err)?;
         }
@@ -205,29 +226,49 @@ impl Storage {
         write_resume(&*self.lock()?, &pos)
     }
 
-    pub fn get_resume(&self, media_url: &str) -> Result<Option<ResumePosition>, RustStreamError> {
+    pub fn get_resume(
+        &self,
+        media_url: &str,
+        episode_data: &str,
+    ) -> Result<Option<ResumePosition>, RustStreamError> {
         self.lock()?
             .query_row(
                 "SELECT media_url, episode_data, position_ms, duration_ms, updated_at
-                 FROM history WHERE media_url = ?1",
-                params![media_url],
+                 FROM history WHERE media_url = ?1 AND episode_data = ?2",
+                params![media_url, episode_data],
                 row_to_resume,
             )
             .optional()
             .map_err(db_err)
     }
 
+    /// The episode last watched in each show, newest first.
     pub fn list_history(&self, limit: usize) -> Result<Vec<ResumePosition>, RustStreamError> {
+        // With MAX(), SQLite takes the other columns from the row that holds the maximum.
+        self.query_history(
+            "SELECT media_url, episode_data, position_ms, duration_ms, MAX(updated_at) AS latest
+             FROM history GROUP BY media_url ORDER BY latest DESC LIMIT ?1",
+            params![limit as i64],
+        )
+    }
+
+    /// Every watched episode of one show, newest first.
+    pub fn list_episode_progress(&self, media_url: &str) -> Result<Vec<ResumePosition>, RustStreamError> {
+        self.query_history(
+            "SELECT media_url, episode_data, position_ms, duration_ms, updated_at
+             FROM history WHERE media_url = ?1 ORDER BY updated_at DESC",
+            params![media_url],
+        )
+    }
+
+    fn query_history(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<ResumePosition>, RustStreamError> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT media_url, episode_data, position_ms, duration_ms, updated_at
-                 FROM history ORDER BY updated_at DESC LIMIT ?1",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![limit as i64], row_to_resume)
-            .map_err(db_err)?;
+        let mut stmt = conn.prepare(sql).map_err(db_err)?;
+        let rows = stmt.query_map(params, row_to_resume).map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
@@ -285,7 +326,10 @@ impl Storage {
 
     pub fn export_backup(&self) -> Result<String, RustStreamError> {
         let bookmarks = self.list_bookmarks(None)?;
-        let history = self.list_history(usize::MAX)?;
+        let history = self.query_history(
+            "SELECT media_url, episode_data, position_ms, duration_ms, updated_at FROM history",
+            [],
+        )?;
         let settings = {
             let conn = self.lock()?;
             let mut stmt = conn.prepare("SELECT key, value FROM settings").map_err(db_err)?;
@@ -343,8 +387,7 @@ fn write_resume(conn: &Connection, p: &ResumePosition) -> Result<(), RustStreamE
     conn.execute(
         "INSERT INTO history (media_url, episode_data, position_ms, duration_ms, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(media_url) DO UPDATE SET
-           episode_data = excluded.episode_data,
+         ON CONFLICT(media_url, episode_data) DO UPDATE SET
            position_ms = excluded.position_ms,
            duration_ms = excluded.duration_ms,
            updated_at = excluded.updated_at",
@@ -425,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_position_overwrites_latest_for_media() {
+    fn each_episode_keeps_its_position_and_history_shows_the_latest() {
         let store = Storage::open_in_memory().unwrap();
         store
             .set_resume("https://mock.test/s/1", "ep-1", 12_000, 60_000, 100)
@@ -434,10 +477,37 @@ mod tests {
             .set_resume("https://mock.test/s/1", "ep-2", 45_000, 60_000, 200)
             .unwrap();
 
-        let pos = store.get_resume("https://mock.test/s/1").unwrap().unwrap();
-        assert_eq!(pos.episode_data, "ep-2");
-        assert_eq!(pos.position_ms, 45_000);
-        assert_eq!(store.list_history(10).unwrap().len(), 1);
+        store
+            .set_resume("https://mock.test/s/1", "ep-1", 13_000, 60_000, 150)
+            .unwrap();
+
+        let pos = store.get_resume("https://mock.test/s/1", "ep-1").unwrap().unwrap();
+        assert_eq!(pos.position_ms, 13_000);
+        let latest = store.list_history(10).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!((latest[0].episode_data.as_str(), latest[0].position_ms), ("ep-2", 45_000));
+        let all = store.list_episode_progress("https://mock.test/s/1").unwrap();
+        assert_eq!(all.iter().map(|p| p.updated_at).collect::<Vec<_>>(), [200, 150]);
+        assert!(store.list_episode_progress("other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn version_1_history_survives_the_upgrade() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (
+                media_url TEXT PRIMARY KEY, episode_data TEXT NOT NULL, position_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            INSERT INTO history VALUES ('show', 'ep-1', 5, 10, 1), ('film', 'f', 7, 10, 2);
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let store = Storage::from_conn(conn).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        store.set_resume("show", "ep-2", 6, 10, 3).unwrap();
+        assert_eq!(store.get_resume("show", "ep-1").unwrap().unwrap().position_ms, 5);
+        assert_eq!(store.list_history(10).unwrap().len(), 2);
     }
 
     #[test]
@@ -473,6 +543,8 @@ mod tests {
         .unwrap();
         src.set_resume("https://mock.test/a", "ep-3", 30_000, 120_000, 600)
             .unwrap();
+        src.set_resume("https://mock.test/a", "ep-2", 120_000, 120_000, 500)
+            .unwrap();
         src.set_setting("theme", "dark").unwrap();
 
         let json = src.export_backup().unwrap();
@@ -481,11 +553,8 @@ mod tests {
         dst.import_backup(&json).unwrap();
         assert_eq!(dst.list_bookmarks(None).unwrap().len(), 1);
         assert_eq!(
-            dst.get_resume("https://mock.test/a")
-                .unwrap()
-                .unwrap()
-                .episode_data,
-            "ep-3"
+            dst.list_episode_progress("https://mock.test/a").unwrap(),
+            src.list_episode_progress("https://mock.test/a").unwrap()
         );
         assert_eq!(dst.get_setting("theme").unwrap().as_deref(), Some("dark"));
 
@@ -500,7 +569,7 @@ mod tests {
             .unwrap();
         assert!(broken.import_backup(&json).is_err());
         assert!(broken.list_bookmarks(None).unwrap().is_empty());
-        assert!(broken.get_resume("https://mock.test/a").unwrap().is_none());
+        assert!(broken.get_resume("https://mock.test/a", "ep-3").unwrap().is_none());
     }
 
     #[test]

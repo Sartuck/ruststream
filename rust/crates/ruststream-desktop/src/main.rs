@@ -1,4 +1,8 @@
+// No console window behind the released app; debug builds keep it for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod catalog;
+mod episodes;
 mod spec;
 mod theme;
 
@@ -14,6 +18,7 @@ use ruststream_app::{AppController, AppEvent, AppState, InstallConfirmer};
 use ruststream_core::error::RustStreamError;
 use ruststream_http::client::{HttpClient, HttpConfig};
 use ruststream_player::libmpv::MpvRenderContext;
+use ruststream_core::models::LoadResponse;
 use ruststream_player::{LibmpvBackend, PlayerBackend, PlayerCommand, UnavailablePlayer};
 use ruststream_plugins::{safe_plugin_name, PluginEntry};
 use ruststream_storage::{AccentColor, AppLayout, BaseTheme, PlayerResize, Settings, Storage, WatchStatus};
@@ -126,6 +131,70 @@ fn apply_theme(ui: &AppWindow, settings: &Settings) {
     ui.set_show_setup(!settings.setup_completed);
 }
 
+/// Applies one change from the settings screen: switches flip, pick lists send the new value.
+/// Returns false, changing nothing, for an unknown key or a value that does not parse.
+fn change_setting(settings: &mut Settings, key: &str, value: &str) -> bool {
+    match key {
+        "autoplay" => settings.autoplay_next = !settings.autoplay_next,
+        "hwdec" => settings.hwdec = !settings.hwdec,
+        "swipe" => settings.swipe_gestures_enabled = !settings.swipe_gestures_enabled,
+        "doubletap" => settings.double_tap_seek_enabled = !settings.double_tap_seek_enabled,
+        "doh" => settings.doh_provider = value.into(),
+        "profile" => settings.active_profile = value.into(),
+        "layout" => {
+            settings.layout = match value {
+                "Auto" => AppLayout::Auto,
+                "Desktop" => AppLayout::Desktop,
+                "Tv" => AppLayout::Tv,
+                _ => return false,
+            }
+        }
+        "resize" => {
+            settings.resize_mode = match value {
+                "Fit" => PlayerResize::Fit,
+                "Fill" => PlayerResize::Fill,
+                "Zoom" => PlayerResize::Zoom,
+                _ => return false,
+            }
+        }
+        "subsize" => match value.parse() {
+            Ok(v) => settings.sub_font_size = v,
+            Err(_) => return false,
+        },
+        "seeksecs" => match value.parse() {
+            Ok(v) => settings.double_tap_seek_secs = v,
+            Err(_) => return false,
+        },
+        "speed" => match value.trim_end_matches('x').parse() {
+            Ok(v) => settings.playback_speed = v,
+            Err(_) => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// "Name" and "12.3 of 45.6 MB · Downloading" for the downloads screen.
+fn download_item(d: &ruststream_downloads::DownloadJob) -> DownloadItem {
+    use ruststream_downloads::DownloadState;
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / 1_000_000.0);
+    let size = match d.total_bytes {
+        Some(total) if d.state != DownloadState::Completed => {
+            format!("{} of {} MB", mb(d.downloaded_bytes), mb(total))
+        }
+        _ => format!("{} MB", mb(d.downloaded_bytes)),
+    };
+    let state = match &d.state {
+        DownloadState::Failed(e) => format!("Failed: {e}"),
+        other => format!("{other:?}"),
+    };
+    let name = d.dest_path.file_name().map(|n| n.to_string_lossy().into_owned());
+    DownloadItem {
+        name: name.unwrap_or_else(|| d.url.clone()).into(),
+        status: format!("{size} · {state}").into(),
+    }
+}
+
 fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA")
@@ -235,10 +304,21 @@ fn spawn_missing_posters(
     ui_weak: &slint::Weak<AppWindow>,
     state: &AppState,
 ) {
+    spawn_posters(rt, http, cache, session, ui_weak, collect_poster_urls(state));
+}
+
+fn spawn_posters(
+    rt: &tokio::runtime::Handle,
+    http: &HttpClient,
+    cache: &ImageCache,
+    session: &Arc<Mutex<UiSession>>,
+    ui_weak: &slint::Weak<AppWindow>,
+    wanted: Vec<String>,
+) {
     let pending: Vec<String> = {
         let mut guard = cache.lock().unwrap();
         let mut urls = Vec::new();
-        for u in collect_poster_urls(state) {
+        for u in wanted {
             if !guard.contains_key(&u) {
                 guard.insert(u.clone(), None);
                 urls.push(u);
@@ -508,10 +588,7 @@ fn sync_state_to_ui(
     let downloads: Vec<DownloadItem> = state
         .downloads
         .iter()
-        .map(|d| DownloadItem {
-            url: d.url.clone().into(),
-            status: format!("{} bytes · {:?}", d.downloaded_bytes, d.state).into(),
-        })
+        .map(download_item)
         .collect();
     ui.set_downloads(model_rc(downloads));
 
@@ -581,17 +658,12 @@ fn sync_state_to_ui(
                 data: ep.data.clone().into(),
             })
             .collect();
-        let mut seasons: Vec<SharedString> = Vec::new();
-        for ep in &eps {
-            if !seasons.iter().any(|s| s == &ep.subtitle) {
-                seasons.push(ep.subtitle.clone());
-            }
-        }
-        if open_detail || !seasons.iter().any(|s| s == &ui.get_selected_season()) {
-            ui.set_selected_season(seasons.first().cloned().unwrap_or_default());
-        }
-        ui.set_detail_seasons(model_rc(seasons));
         ui.set_detail_episodes(model_rc(eps));
+        if open_detail {
+            ui.set_selected_season("".into());
+            ui.set_selected_episode_range("".into());
+        }
+        sync_episode_view(ui, state, d, cache);
         if open_detail {
             ui.set_showing_detail(true);
         }
@@ -601,10 +673,7 @@ fn sync_state_to_ui(
         .links
         .iter()
         .enumerate()
-        .map(|(i, l)| LinkItem {
-            label: format_link_label(l, i).into(),
-            index: i as i32,
-        })
+        .map(|(i, l)| link_item(l, i))
         .collect();
     if !same_items(&ui.get_player_links(), &links) {
         ui.set_player_links(model_rc(links));
@@ -612,6 +681,74 @@ fn sync_state_to_ui(
     ui.set_active_link_index(active_link_idx as i32);
 
     sync_playback_to_ui(ui, state);
+}
+
+/// The season, range and order picked on the detail page.
+fn episode_view(ui: &AppWindow, state: &AppState, d: &LoadResponse) -> episodes::EpisodeView {
+    episodes::view(
+        d,
+        &state.episode_progress,
+        &ui.get_selected_season(),
+        &ui.get_selected_episode_range(),
+        &ui.get_selected_episode_sort(),
+    )
+}
+
+fn sync_episode_view(ui: &AppWindow, state: &AppState, d: &LoadResponse, cache: &ImageCache) {
+    let v = episode_view(ui, state, d);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as i64);
+    let rows: Vec<EpisodeRow> = v
+        .rows
+        .iter()
+        .map(|&i| {
+            let ep = &d.episodes[i];
+            let has = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let number = episodes::number(ep, i);
+            EpisodeRow {
+                title: episodes::title(ep, i).into(),
+                rating: ep
+                    .rating
+                    .filter(|&r| r > 0.1)
+                    .map(|r| format!("Rated: {r:.1}"))
+                    .unwrap_or_default()
+                    .into(),
+                runtime: episodes::readable_minutes(ep.run_time.unwrap_or(0).into()).into(),
+                date: ep.air_date.map(|t| episodes::air_date(t, now_ms)).unwrap_or_default().into(),
+                description: ep.description.as_deref().unwrap_or_default().trim().into(),
+                poster: cached_poster(cache, ep.poster_url.as_deref()),
+                large: has(&ep.poster_url) || has(&ep.description),
+                upcoming: ep.air_date.is_some_and(|t| t > now_ms),
+                progress: episodes::progress(ep, &d.url, &state.episode_progress),
+                data: ep.data.clone().into(),
+                filename: match ep.season {
+                    Some(s) => format!("{} - S{s:02}E{number:02}.mp4", d.name),
+                    None => format!("{} - E{number:02}.mp4", d.name),
+                }
+                .into(),
+            }
+        })
+        .collect();
+    let choices = |labels: Vec<String>| {
+        model_rc(
+            labels
+                .into_iter()
+                .map(|l| ChoiceItem { label: l.clone().into(), value: l.into() })
+                .collect(),
+        )
+    };
+    ui.set_detail_seasons(choices(v.seasons));
+    ui.set_selected_season(v.season.into());
+    ui.set_episode_ranges(choices(v.ranges));
+    ui.set_selected_episode_range(v.range.into());
+    ui.set_episode_sorts(choices(v.sorts));
+    ui.set_episode_sort_label(episodes::sort_button(&v.sort).into());
+    ui.set_selected_episode_sort(v.sort.into());
+    ui.set_episode_count(v.count.into());
+    if !same_items(&ui.get_episode_rows(), &rows) {
+        ui.set_episode_rows(model_rc(rows));
+    }
 }
 
 fn sync_position_to_ui(ui: &AppWindow, pb: &ruststream_player::PlaybackState) {
@@ -746,19 +883,30 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
     }
 }
 
-fn format_link_label(l: &ruststream_core::models::ExtractorLink, index: usize) -> String {
+fn link_item(l: &ruststream_core::models::ExtractorLink, index: usize) -> LinkItem {
     let src = l.source.trim();
     let name = l.name.trim();
-    let base = match (src.is_empty(), name.is_empty()) {
-        (false, false) if !src.eq_ignore_ascii_case(name) => format!("{src} • {name}"),
-        (false, _) => src.to_string(),
-        (true, false) => name.to_string(),
-        (true, true) => format!("Source #{}", index + 1),
+    let (label, detail) = match (src.is_empty(), name.is_empty()) {
+        (false, false) if !src.eq_ignore_ascii_case(name) => (src.to_string(), name),
+        (false, _) => (src.to_string(), ""),
+        (true, false) => (name.to_string(), ""),
+        (true, true) => (format!("Source #{}", index + 1), ""),
     };
-    if l.quality > 0 && !base.contains(&format!("{}p", l.quality)) {
-        format!("{base} • {}p", l.quality)
-    } else {
-        base
+    LinkItem {
+        label: label.into(),
+        detail: detail.into(),
+        quality: if l.quality > 0 { format!("{}p", l.quality).into() } else { Default::default() },
+        index: index as i32,
+    }
+}
+
+/// The first part names the track; the rest is shown under it.
+fn track_item(t: &ruststream_player::MediaTrack, parts: &[String]) -> TrackItem {
+    TrackItem {
+        id: t.id as i32,
+        label: parts[0].as_str().into(),
+        detail: parts[1..].join(" • ").into(),
+        selected: t.selected,
     }
 }
 
@@ -829,6 +977,7 @@ fn build_track_items(
     let mut subs = vec![TrackItem {
         id: -1,
         label: "No Subtitles".into(),
+        detail: Default::default(),
         selected: !any_sub_selected,
     }];
     let mut audio = Vec::new();
@@ -855,11 +1004,7 @@ fn build_track_items(
                 if t.external {
                     parts.push("Online".into());
                 }
-                subs.push(TrackItem {
-                    id: t.id as i32,
-                    label: parts.join(" • ").into(),
-                    selected: t.selected,
-                });
+                subs.push(track_item(t, &parts));
             }
             "audio" => {
                 let lang = t
@@ -890,11 +1035,7 @@ fn build_track_items(
                 if let Some(c) = codec {
                     parts.push(c);
                 }
-                audio.push(TrackItem {
-                    id: t.id as i32,
-                    label: parts.join(" • ").into(),
-                    selected: t.selected,
-                });
+                audio.push(track_item(t, &parts));
             }
             "video" => {
                 let mut parts: Vec<String> = Vec::new();
@@ -912,11 +1053,7 @@ fn build_track_items(
                 if parts.is_empty() {
                     parts.push(format!("Video #{}", t.id));
                 }
-                video.push(TrackItem {
-                    id: t.id as i32,
-                    label: parts.join(" • ").into(),
-                    selected: t.selected,
-                });
+                video.push(track_item(t, &parts));
             }
             _ => {}
         }
@@ -1081,6 +1218,9 @@ fn dispatch_async(
                             ui.set_has_next_episode(idx.is_some_and(|i| i + 1 < count));
                         }
                         sync_state_to_ui(&ui, &state, &cache_ui, open_detail, link_idx);
+                        if open_detail {
+                            ui.invoke_update_episode_view();
+                        }
                         if let Some(msg) = toast {
                             set_timed_toast(&ui, msg.into());
                         }
@@ -1688,6 +1828,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
                             sync_playback_to_ui(&ui, &state);
+                            ui.invoke_update_episode_view();
                         }
                     });
                 }
@@ -1806,67 +1947,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
-        ui.on_toggle_setting(move |key| {
+        ui.on_change_setting(move |key, value| {
             let mut settings = sess_c.lock().unwrap().last_state.settings.clone();
-            match key.as_str() {
-                "autoplay" => settings.autoplay_next = !settings.autoplay_next,
-                "hwdec" => settings.hwdec = !settings.hwdec,
-                "doh" => {
-                    settings.doh_provider = match settings.doh_provider.as_str() {
-                        "cloudflare" => "google".into(),
-                        "google" => "quad9".into(),
-                        _ => "cloudflare".into(),
-                    };
-                }
-                "profile" => {
-                    settings.active_profile = match settings.active_profile.as_str() {
-                        "Default" => "Kids".into(),
-                        "Kids" => "Guest".into(),
-                        _ => "Default".into(),
-                    };
-                }
-                "layout" => {
-                    settings.layout = match settings.layout {
-                        AppLayout::Auto => AppLayout::Desktop,
-                        AppLayout::Desktop => AppLayout::Tv,
-                        AppLayout::Tv => AppLayout::Auto,
-                    };
-                }
-                "subsize" => {
-                    settings.sub_font_size = match settings.sub_font_size {
-                        42 => 52,
-                        52 => 32,
-                        _ => 42,
-                    };
-                }
-                "resize" => {
-                    settings.resize_mode = match settings.resize_mode {
-                        PlayerResize::Fit => PlayerResize::Fill,
-                        PlayerResize::Fill => PlayerResize::Zoom,
-                        PlayerResize::Zoom => PlayerResize::Fit,
-                    };
-                }
-                "speed" => {
-                    settings.playback_speed = match (settings.playback_speed * 100.0).round() as i32 {
-                        100 => 1.25,
-                        125 => 1.5,
-                        150 => 2.0,
-                        200 => 0.75,
-                        _ => 1.0,
-                    };
-                }
-                "swipe" => settings.swipe_gestures_enabled = !settings.swipe_gestures_enabled,
-                "doubletap" => settings.double_tap_seek_enabled = !settings.double_tap_seek_enabled,
-                "seeksecs" => {
-                    settings.double_tap_seek_secs = match settings.double_tap_seek_secs {
-                        5 => 10,
-                        10 => 15,
-                        15 => 20,
-                        20 => 30,
-                        _ => 5,
-                    };
-                }
-                _ => return,
+            if !change_setting(&mut settings, &key, &value) {
+                return;
             }
             if let Some(ui) = weak.upgrade() {
                 apply_theme(&ui, &settings);
@@ -1940,6 +2024,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        });
+    }
+    {
+        let h = rt_handle.clone();
+        let http_c = image_http.clone();
+        let cache_c = Arc::clone(&image_cache);
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        ui.on_update_episode_view(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let state = sess_c.lock().unwrap().last_state.clone();
+            let Some(d) = &state.detail else { return; };
+            sync_episode_view(&ui, &state, d, &cache_c);
+            // Only the stills on show: a long series has more than the image cache holds.
+            let stills = episode_view(&ui, &state, d)
+                .rows
+                .iter()
+                .filter_map(|&i| d.episodes[i].poster_url.clone())
+                .filter(|u| u.starts_with("http"))
+                .collect();
+            spawn_posters(&h, &http_c, &cache_c, &sess_c, &weak, stills);
         });
     }
     {
@@ -2675,11 +2780,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         let ticks = Arc::clone(&tick_count);
         sync_timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
-            let (active, ep_data) = {
+            let (active, ep_data, switching) = {
                 let s = sess_c.lock().unwrap();
                 (
                     s.last_state.playback.active_url.is_some(),
                     s.active_episode_data.clone(),
+                    // The player may already be on the next video: its position is not this episode's.
+                    s.play_task.is_some(),
                 )
             };
             if !active {
@@ -2693,7 +2800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shown_error = Arc::clone(&shown_error);
             h.spawn(async move {
                 if let Ok(state) = ctrl.dispatch(AppEvent::SyncPlayback).await {
-                    if n % 10 == 0 && state.playback.is_playing && state.playback.position_ms > 0 {
+                    if n % 10 == 0 && !switching && state.playback.is_playing && state.playback.position_ms > 0 {
                         if let Some(media_url) = state.detail.as_ref().map(|d| d.url.clone()) {
                             let _ = ctrl
                                 .dispatch(AppEvent::SaveResume {
@@ -2743,8 +2850,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_skip_chapter, build_track_items, format_link_label, format_ms, language_name, model_rc,
-        same_items, seek_target,
+        active_skip_chapter, build_track_items, change_setting, download_item, format_ms, language_name, link_item, model_rc, same_items,
+        seek_target,
     };
     use ruststream_core::models::ExtractorLink;
     use ruststream_player::{MediaTrack, VideoChapter};
@@ -2755,6 +2862,43 @@ mod tests {
         assert!(same_items(&current, &[1, 2]));
         assert!(!same_items(&current, &[1, 3]));
         assert!(!same_items(&current, &[1]));
+    }
+
+    #[test]
+    fn change_setting_applies_values_and_rejects_bad_ones() {
+        let mut s = ruststream_storage::Settings::default();
+        for (key, value) in [("speed", "1.50x"), ("subsize", "52"), ("seeksecs", "30"), ("resize", "Zoom"), ("layout", "Tv"), ("doh", "none")] {
+            assert!(change_setting(&mut s, key, value), "{key}");
+        }
+        assert_eq!((s.playback_speed, s.sub_font_size, s.double_tap_seek_secs), (1.5, 52, 30));
+        assert_eq!((s.resize_mode, s.layout, s.doh_provider.as_str()), (super::PlayerResize::Zoom, super::AppLayout::Tv, "none"));
+
+        let autoplay = s.autoplay_next;
+        assert!(change_setting(&mut s, "autoplay", ""));
+        assert_eq!(s.autoplay_next, !autoplay);
+
+        let before = s.clone();
+        for (key, value) in [("speed", "fast"), ("subsize", ""), ("resize", "Wide"), ("nope", "1")] {
+            assert!(!change_setting(&mut s, key, value), "{key}");
+        }
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn download_item_shows_file_name_and_progress() {
+        use ruststream_downloads::{DownloadJob, DownloadState};
+        let mut job = DownloadJob {
+            id: 1,
+            url: "https://example.com/v?token=1".into(),
+            dest_path: "downloads/Night Signal.mp4".into(),
+            total_bytes: Some(20_000_000),
+            downloaded_bytes: 5_000_000,
+            state: DownloadState::Downloading,
+        };
+        let item = download_item(&job);
+        assert_eq!((item.name.as_str(), item.status.as_str()), ("Night Signal.mp4", "5.0 of 20.0 MB · Downloading"));
+        job.state = DownloadState::Failed("HTTP 403".into());
+        assert_eq!(download_item(&job).status.as_str(), "5.0 of 20.0 MB · Failed: HTTP 403");
     }
 
     #[test]
@@ -2774,13 +2918,15 @@ mod tests {
     }
 
     #[test]
-    fn format_link_label_includes_source_and_provider_without_duplication() {
+    fn link_item_splits_source_provider_and_quality_without_duplication() {
         let mut link = ExtractorLink::new("VidSrc", "StreamX", "https://example.com/v.m3u8", true);
         link.quality = 1080;
-        assert_eq!(format_link_label(&link, 0), "VidSrc • StreamX • 1080p");
+        let item = link_item(&link, 0);
+        assert_eq!((item.label.as_str(), item.detail.as_str(), item.quality.as_str()), ("VidSrc", "StreamX", "1080p"));
 
         let same = ExtractorLink::new("StreamX", "StreamX", "https://example.com/v.mp4", false);
-        assert_eq!(format_link_label(&same, 0), "StreamX");
+        let item = link_item(&same, 0);
+        assert_eq!((item.label.as_str(), item.detail.as_str(), item.quality.as_str()), ("StreamX", "", ""));
     }
 
     #[test]
@@ -2829,9 +2975,9 @@ mod tests {
         let (subs, audio, video) = build_track_items(&tracks);
         assert_eq!(subs[0].label.as_str(), "No Subtitles");
         assert!(subs[0].selected);
-        assert_eq!(subs[1].label.as_str(), "English • Signs • Online");
-        assert_eq!(audio[0].label.as_str(), "Japanese • Stereo • AAC");
-        assert_eq!(video[0].label.as_str(), "1920x1080 • H264");
+        assert_eq!((subs[1].label.as_str(), subs[1].detail.as_str()), ("English", "Signs • Online"));
+        assert_eq!((audio[0].label.as_str(), audio[0].detail.as_str()), ("Japanese", "Stereo • AAC"));
+        assert_eq!((video[0].label.as_str(), video[0].detail.as_str()), ("1920x1080", "H264"));
     }
 
     #[test]

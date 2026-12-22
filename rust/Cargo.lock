@@ -5314,6 +5314,7 @@ dependencies = [
  "image",
  "ruststream-app",
  "ruststream-core",
+ "ruststream-downloads",
  "ruststream-http",
  "ruststream-player",
  "ruststream-plugins",

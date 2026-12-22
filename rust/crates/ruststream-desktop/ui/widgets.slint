@@ -1,0 +1,483 @@
+import { Pressable } from "player.slint";
+
+export struct MediaCard {
+    name: string,
+    url: string,
+    api_name: string,
+    media_type: string,
+    quality: string,
+    year: string,
+    poster: image,
+}
+
+export global Theme {
+    in-out property <color> bg: #111111;
+    in-out property <color> surface: #161616;
+    in-out property <color> nav-bg: #1c1c20;
+    in-out property <color> elevated: #2b2c30;
+    in-out property <color> primary: #3d50fa;
+    in-out property <color> primary-dark: #2736b8;
+    in-out property <color> on-primary: #ffffff;
+    in-out property <color> ongoing: #f53b66;
+    in-out property <color> text: #e9eaee;
+    in-out property <color> muted: #9ba0a4;
+    in-out property <color> icon: #9ba0a6;
+    in-out property <color> border: #ffffff14;
+    // Tints that work on every theme
+    out property <color> hover: text.with-alpha(0.05);
+    out property <color> pressed: text.with-alpha(0.13);
+    out property <color> selected: text.with-alpha(0.09);
+}
+
+export component Press inherits Pressable {
+    ring-color: Theme.text;
+    ring-offset: 0px;
+}
+
+export component Pill inherits Rectangle {
+    in property <string> label;
+    border-radius: 6px;
+    background: Theme.selected;
+    height: 24px;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: label;
+            color: Theme.text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// CloudStream's WhiteButton (primary) and BlackButton
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path: "";
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <color> fg: primary ? Theme.bg : Theme.text;
+
+    horizontal-stretch: 0;
+    height: 40px;
+    border-radius: 8px;
+    opacity: enabled ? 1 : 0.5;
+    background: primary ? (ta.pressed ? Theme.text.with-alpha(0.75) : (ta.has-hover ? Theme.text.with-alpha(0.88) : Theme.text))
+                        : (ta.pressed ? Theme.text.with-alpha(0.2) : (ta.has-hover ? Theme.text.with-alpha(0.14) : Theme.selected));
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        alignment: center;
+        if icon-path != "" : VerticalLayout {
+            alignment: center;
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                fill: fg;
+                commands: icon-path;
+            }
+        }
+        Text {
+            text: label;
+            color: fg;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    ta := Press {
+        enabled: root.enabled;
+        name: label;
+        ring-radius: 8px;
+        ring-offset: 3px;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component NavButton inherits Rectangle {
+    in property <string> icon-path;
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 60px;
+
+    Rectangle {
+        y: 4px;
+        width: 52px;
+        height: 32px;
+        border-radius: 16px;
+        background: active ? Theme.primary : (ta.has-hover ? Theme.selected : transparent);
+        animate background { duration: 120ms; }
+        Path {
+            width: 20px;
+            height: 20px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            fill: active ? Theme.on-primary : (ta.has-hover ? Theme.text : Theme.icon);
+            commands: icon-path;
+        }
+    }
+    Text {
+        y: 40px;
+        text: label;
+        color: active || ta.has-hover ? Theme.text : Theme.muted;
+        font-size: 11px;
+        font-weight: active ? 700 : 500;
+    }
+    ta := Press {
+        name: label;
+        ring-radius: 8px;
+        checkable: true;
+        checked: active;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 17px;
+    background: selected ? Theme.primary : (ta.has-hover ? Theme.text.with-alpha(0.14) : Theme.selected);
+    animate background { duration: 120ms; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: label;
+            color: selected ? Theme.on-primary : Theme.text;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    ta := Press {
+        name: label;
+        ring-radius: 17px;
+        checkable: true;
+        checked: selected;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: 24px;
+    font-weight: 700;
+}
+
+export component EmptyState inherits VerticalLayout {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> hint;
+
+    padding-top: 96px;
+    spacing: 8px;
+    HorizontalLayout {
+        alignment: center;
+        Image {
+            source: icon;
+            width: 48px;
+            height: 48px;
+            colorize: Theme.muted;
+            opacity: 0.6;
+        }
+    }
+    Text {
+        text: title;
+        color: Theme.text;
+        font-size: 16px;
+        font-weight: 600;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: hint;
+        color: Theme.muted;
+        font-size: 14px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+// CloudStream's PreferenceCategory: a heading and its rows
+export component PrefGroup inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+    if title != "" : Text {
+        text: title;
+        color: Theme.muted;
+        font-size: 13px;
+        font-weight: 600;
+    }
+    Rectangle {
+        border-radius: 12px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: 4px;
+            @children
+        }
+    }
+}
+
+// CloudStream's Preference: icon, title and summary, then a switch, a value, or the children
+export component PrefRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> summary;
+    in property <string> value;
+    in property <bool> interactive: true;
+    in property <bool> checkable: false;
+    in property <bool> checked: false;
+    callback clicked();
+
+    border-radius: 8px;
+    background: !interactive ? transparent : (ta.pressed ? Theme.pressed : (ta.has-hover ? Theme.hover : transparent));
+    animate background { duration: 120ms; }
+
+    ta := Press {
+        enabled: interactive;
+        name: title + (value != "" ? ", " + value : "");
+        ring-radius: 8px;
+        checkable: root.checkable;
+        checked: root.checked;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 16px;
+
+        if icon.width > 0 : VerticalLayout {
+            alignment: center;
+            Image {
+                source: icon;
+                width: 22px;
+                height: 22px;
+                colorize: Theme.icon;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-height: 60px;
+            alignment: center;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 2px;
+            Text {
+                text: title;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+                min-width: 0px;
+                wrap: word-wrap;
+            }
+            if summary != "" : Text {
+                text: summary;
+                color: Theme.muted;
+                font-size: 13px;
+                min-width: 0px;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            if value != "" : Text {
+                text: value;
+                color: Theme.muted;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+            if value != "" && interactive : VerticalLayout {
+                alignment: center;
+                padding-left: 6px;
+                Image {
+                    source: @image-url("icons/ic_baseline_keyboard_arrow_right_24.svg");
+                    width: 20px;
+                    height: 20px;
+                    colorize: Theme.icon;
+                }
+            }
+            if checkable : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 44px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: checked ? Theme.primary : Theme.text.with-alpha(0.2);
+                    animate background { duration: 150ms; }
+                    Rectangle {
+                        x: checked ? 23px : 3px;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: checked ? Theme.on-primary : Theme.text;
+                        animate x { duration: 150ms; easing: ease-out; }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                @children
+            }
+        }
+    }
+}
+
+export component Modal inherits Rectangle {
+    in property <string> title;
+    in property <length> card-width: 440px;
+    callback dismissed();
+
+    width: 100%;
+    height: 100%;
+    background: #000000a6;
+
+    TouchArea {
+        clicked => { root.dismissed(); }
+    }
+    Rectangle {
+        width: Math.min(card-width, parent.width - 48px);
+        height: Math.min(content.preferred-height, parent.height - 48px);
+        border-radius: 16px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000099;
+
+        TouchArea {} // absorb clicks inside card
+
+        content := VerticalLayout {
+            padding: 24px;
+            spacing: 16px;
+            Text {
+                text: title;
+                color: Theme.text;
+                font-size: 20px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            @children
+        }
+    }
+}
+
+export component PosterCard inherits Rectangle {
+    in property <MediaCard> card;
+    in property <length> card-width: 150px;
+    callback clicked();
+
+    width: card-width;
+    height: card-width * 1.5 + 50px;
+
+    Rectangle {
+        y: 0px;
+        height: card-width * 1.5;
+        border-radius: 10px;
+        background: Theme.elevated;
+        clip: true;
+
+        if card.poster.width > 0 : Image {
+            width: 100%;
+            height: 100%;
+            source: card.poster;
+            image-fit: cover;
+        }
+        if card.poster.width == 0 : Text {
+            width: parent.width - 24px;
+            text: card.name;
+            color: Theme.muted;
+            font-size: 15px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            background: ta.pressed ? #00000059 : (ta.has-hover ? #00000033 : transparent);
+            animate background { duration: 120ms; }
+        }
+        // Always over a poster, so not themed
+        Rectangle {
+            x: 8px;
+            y: 8px;
+            width: badge.preferred-width;
+            height: 22px;
+            border-radius: 6px;
+            background: #111111d9;
+            badge := HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                Text {
+                    text: card.quality != "" ? card.quality : card.media_type;
+                    color: #ffffff;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+    Text {
+        x: 0px;
+        y: card-width * 1.5 + 8px;
+        width: 100%;
+        text: card.name;
+        color: Theme.text;
+        font-size: 14px;
+        font-weight: 600;
+        overflow: elide;
+    }
+    Text {
+        x: 0px;
+        y: card-width * 1.5 + 29px;
+        width: 100%;
+        text: card.year != "" ? card.api_name + " · " + card.year : card.api_name;
+        color: Theme.muted;
+        font-size: 12px;
+        overflow: elide;
+    }
+    ta := Press {
+        name: card.name;
+        ring-radius: 10px;
+        ring-offset: 2px;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Fills the width with as many equal columns as fit.
+export component PosterGrid inherits Rectangle {
+    in property <[MediaCard]> cards;
+    callback opened(MediaCard);
+
+    property <length> gap: 16px;
+    property <int> columns: Math.max(1, Math.floor((self.width + gap) / (150px + gap)));
+    property <length> card-width: (self.width - gap * (columns - 1)) / columns;
+    property <length> row-height: card-width * 1.5 + 50px + gap;
+
+    height: Math.ceil(cards.length / columns) * row-height;
+
+    for card[i] in cards : PosterCard {
+        x: Math.mod(i, columns) * (root.card-width + gap);
+        y: Math.floor(i / columns) * row-height;
+        card-width: root.card-width;
+        card: card;
+        clicked => { root.opened(card); }
+    }
+}

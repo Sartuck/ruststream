@@ -1,0 +1,244 @@
+import { Theme, Press } from "widgets.slint";
+
+export struct EpisodeRow {
+    title: string,
+    rating: string,
+    runtime: string,
+    date: string,
+    description: string,
+    poster: image,
+    large: bool, // has a still or a description
+    upcoming: bool,
+    progress: float, // 1 = watched
+    data: string,
+    filename: string,
+}
+
+// CloudStream's MultiSelectButton
+export component SelectButton inherits Rectangle {
+    in property <string> name;
+    in property <string> label;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    height: 40px;
+    border-radius: 8px;
+    background: ta.pressed ? Theme.text.with-alpha(0.2) : (ta.has-hover ? Theme.text.with-alpha(0.14) : Theme.selected);
+    animate background { duration: 120ms; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        spacing: 4px;
+        Text {
+            text: label;
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("icons/ic_baseline_arrow_drop_down_24.svg");
+                width: 24px;
+                height: 24px;
+                colorize: Theme.text;
+            }
+        }
+    }
+    ta := Press {
+        name: root.name + ", " + label;
+        ring-radius: 8px;
+        ring-offset: 3px;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PlayIcon inherits Rectangle {
+    in property <bool> watched;
+    in property <color> fg;
+
+    border-radius: self.width / 2;
+    Image {
+        source: watched ? @image-url("icons/ic_baseline_check_24.svg") : @image-url("icons/ic_baseline_play_arrow_24.svg");
+        width: root.width * 0.6;
+        height: self.width;
+        colorize: fg;
+    }
+}
+
+component WatchBar inherits Rectangle {
+    in property <float> progress;
+    in property <color> track;
+
+    height: 4px;
+    background: track;
+    clip: true;
+    Rectangle {
+        x: 0px;
+        width: parent.width * progress;
+        background: Theme.primary;
+    }
+}
+
+// CloudStream's result_episode_large, or result_episode when there is no still and no description
+export component EpisodeCard inherits Rectangle {
+    in property <EpisodeRow> ep;
+    callback play();
+    callback download();
+
+    property <bool> expanded: false;
+
+    border-radius: 10px;
+    background: card-ta.pressed ? Theme.pressed : (card-ta.has-hover ? Theme.selected : (ep.large ? Theme.surface : transparent));
+    animate background { duration: 120ms; }
+
+    card-ta := Press {
+        name: "Play " + ep.title + (ep.progress >= 1 ? ", watched" : (ep.progress > 0 ? ", " + Math.round(ep.progress * 100) + "% watched" : ""));
+        ring-radius: 10px;
+        clicked => { root.play(); }
+    }
+
+    VerticalLayout {
+        padding: ep.large ? 10px : 0px;
+        padding-left: 10px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: ep.large ? 15px : 10px;
+
+            if ep.large : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 126px;
+                    height: 72px;
+                    border-radius: 4px;
+                    background: Theme.elevated;
+                    clip: true;
+                    if ep.poster.width > 0 : Image {
+                        width: 100%;
+                        height: 100%;
+                        source: ep.poster;
+                        image-fit: cover;
+                    }
+                    if ep.upcoming && ep.poster.width == 0 : Path {
+                        width: 28px;
+                        height: 28px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: Theme.muted;
+                        commands: "M6 2v6l4 4-4 4v6h12v-6l-4-4 4-4V2H6zm10 14.5V20H8v-3.5l4-4 4 4zm-4-5l-4-4V4h8v3.5l-4 4z";
+                    }
+                    // Always over a still, so not themed
+                    if !ep.upcoming : PlayIcon {
+                        width: 40px;
+                        height: 40px;
+                        background: #000000b3;
+                        fg: #ffffff;
+                        watched: ep.progress >= 1;
+                    }
+                    if ep.progress > 0 : WatchBar {
+                        y: parent.height - self.height;
+                        track: #ffffff66;
+                        progress: ep.progress;
+                    }
+                }
+            }
+            if !ep.large : VerticalLayout {
+                alignment: center;
+                PlayIcon {
+                    width: 28px;
+                    height: 28px;
+                    fg: Theme.text;
+                    watched: ep.progress >= 1;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-height: 50px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: ep.title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: ep.large ? 700 : 400;
+                    min-width: 0px;
+                    wrap: word-wrap;
+                }
+                if !ep.large && ep.progress > 0 : HorizontalLayout {
+                    alignment: start;
+                    WatchBar {
+                        width: 126px;
+                        border-radius: 2px;
+                        track: Theme.text.with-alpha(0.2);
+                        progress: ep.progress;
+                    }
+                }
+                if ep.rating != "" || ep.runtime != "" : HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    if ep.rating != "" : Text {
+                        text: ep.rating;
+                        color: Theme.muted;
+                        font-size: 13px;
+                    }
+                    if ep.runtime != "" : Text {
+                        text: ep.runtime;
+                        color: Theme.muted;
+                        font-size: 13px;
+                    }
+                }
+                if ep.date != "" : Text {
+                    text: ep.date;
+                    color: Theme.muted;
+                    font-size: 13px;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Rectangle {
+                    width: 50px;
+                    height: 50px;
+                    border-radius: 25px;
+                    background: dl-ta.pressed ? Theme.pressed : (dl-ta.has-hover ? Theme.selected : transparent);
+                    Image {
+                        source: @image-url("icons/ic_baseline_download_24.svg");
+                        width: 24px;
+                        height: 24px;
+                        colorize: Theme.text;
+                    }
+                    dl-ta := Press {
+                        name: "Download " + ep.title;
+                        ring-radius: 25px;
+                        clicked => { root.download(); }
+                    }
+                }
+            }
+        }
+
+        // Four lines until clicked
+        if ep.description != "" : Rectangle {
+            height: expanded ? description.preferred-height : Math.min(description.preferred-height, 76px);
+            description := Text {
+                width: 100%;
+                height: 100%;
+                text: ep.description;
+                color: Theme.muted;
+                font-size: 14px;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+            Press {
+                name: ep.description;
+                ring-radius: 4px;
+                checkable: true;
+                checked: expanded;
+                clicked => { expanded = !expanded; }
+            }
+        }
+    }
+}

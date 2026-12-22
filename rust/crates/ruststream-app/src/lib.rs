@@ -39,6 +39,9 @@ pub struct AppState {
     pub playback: PlaybackState,
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<ResumePosition>,
+    /// Watched episodes of the open `detail`, newest first.
+    #[serde(default)]
+    pub episode_progress: Vec<ResumePosition>,
     pub downloads: Vec<DownloadJob>,
     pub repos: Vec<String>,
     pub available_plugins: Vec<PluginEntry>,
@@ -338,7 +341,9 @@ impl AppController {
                 let mut detail = api.load(&url).await?;
                 // Playback looks the provider up by this name, so do not trust the plugin to set it.
                 detail.api_name = provider;
+                let episode_progress = self.storage.list_episode_progress(&detail.url)?;
                 let mut st = self.state.write().await;
+                st.episode_progress = episode_progress;
                 st.detail = Some(detail);
                 st.error = None;
             }
@@ -393,10 +398,9 @@ impl AppController {
                 let (saved_pos, settings) = {
                     let st = self.state.read().await;
                     let media_url = st.detail.as_ref().map(|d| d.url.as_str()).unwrap_or("");
-                    let resume = self.storage.get_resume(media_url).ok().flatten();
+                    let resume = self.storage.get_resume(media_url, &data).ok().flatten();
                     (
                         resume
-                            .filter(|r| r.episode_data == data)
                             // Watched to the end: start over instead of resuming at the credits.
                             .filter(|r| r.duration_ms == 0 || r.position_ms < r.duration_ms / 100 * 95)
                             .map(|r| r.position_ms)
@@ -653,7 +657,11 @@ impl AppController {
                     duration_ms,
                     unix_now(),
                 )?;
-                self.state.write().await.history = self.storage.list_history(50)?;
+                let mut st = self.state.write().await;
+                st.history = self.storage.list_history(50)?;
+                if st.detail.as_ref().is_some_and(|d| d.url == media_url) {
+                    st.episode_progress = self.storage.list_episode_progress(&media_url)?;
+                }
             }
             AppEvent::ToggleBookmark { status } => {
                 let detail = self
@@ -856,6 +864,9 @@ impl AppController {
                 st.repos = repos;
                 st.bookmarks = bookmarks;
                 st.history = history;
+                if let Some(d) = &st.detail {
+                    st.episode_progress = self.storage.list_episode_progress(&d.url)?;
+                }
                 st.downloads = downloads;
             }
             AppEvent::UpdateSettings { settings } => {
@@ -1632,6 +1643,24 @@ mod tests {
                 .unwrap();
             assert_eq!(s.playback.position_ms, expected);
         }
+
+        // A second episode adds its own position, and reopening the show brings both back.
+        app.dispatch(AppEvent::SaveResume {
+            media_url: "u".into(),
+            episode_data: "ep2".into(),
+            position_ms: 20_000,
+            duration_ms: 100_000,
+        })
+        .await
+        .unwrap();
+        let s = app
+            .dispatch(AppEvent::LoadDetail { provider: "Slow".into(), url: "u".into() })
+            .await
+            .unwrap();
+        let mut saved: Vec<_> =
+            s.episode_progress.iter().map(|p| (p.episode_data.as_str(), p.position_ms)).collect();
+        saved.sort_unstable();
+        assert_eq!(saved, [("ep", 99_000), ("ep2", 20_000)]);
     }
 
     #[tokio::test]
