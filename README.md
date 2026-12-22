@@ -1,7 +1,7 @@
 # RustStream
 
 <p align="left">
-  <img src="logo.jpg" alt="RustStream Logo" width="220" />
+  <img src="logo.svg" alt="RustStream Logo" width="220" />
 </p>
 
 **⚠️ Warning: By default, this app doesn't provide any video sources; you have to install extensions to add functionality to the app.**
