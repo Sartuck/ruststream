@@ -1,6 +1,6 @@
 import { ScrollView, LineEdit, Palette } from "std-widgets.slint";
 import { CloudStreamPlayer, PlayerTheme, PlayerFormat, EpisodeItem, LinkItem, TrackItem, ChoiceRow } from "player.slint";
-import { Theme, MediaCard, Press, Pill, ActionButton, NavButton, Chip, PageTitle, EmptyState, PrefGroup, PrefRow, Modal, PosterCard, PosterGrid } from "widgets.slint";
+import { Theme, MediaCard, Press, Pill, ActionButton, NavButton, Chip, PageTitle, EmptyState, PrefGroup, PrefRow, Modal, PosterCard, PosterGrid, TitleBar, Splash, Toast } from "widgets.slint";
 import { EpisodeRow, EpisodeCard, SelectButton } from "episodes.slint";
 export { EpisodeItem, LinkItem, PlayerTheme, PlayerFormat, Theme, MediaCard }
 
@@ -43,7 +43,14 @@ export component AppWindow inherits Window {
     preferred-height: 760px;
     min-width: 860px;
     min-height: 580px;
+    no-frame: true;
+    // A maximized window must not resize, or its edge would swallow clicks on the close button.
+    resize-border-width: root.maximized || root.full-screen ? 0px : 5px;
     background: player-active ? transparent : Theme.bg;
+
+    property <bool> splash-active: true;
+    property <bool> on-home: !player-active && !showing-detail && active-tab == 0;
+    property <bool> page-scrolled: false;
 
     // Navigation & view state
     in-out property <int> active-tab: 0; // 0=Home, 1=Search, 2=Library, 3=Downloads, 4=Settings
@@ -228,6 +235,7 @@ export component AppWindow inherits Window {
     callback confirm-install-respond(bool);
 
     // Callbacks
+    callback minimize-window();
     callback select-provider(string);
     callback open-detail(string, string); // provider, url
     callback close-detail();
@@ -400,6 +408,9 @@ export component AppWindow inherits Window {
         // Main Content + Optional Bottom Player Bar
         VerticalLayout {
             horizontal-stretch: 1;
+
+            // Room for the title bar. On the home page the hero runs up behind it instead.
+            if !player-active && !on-home && !root.full-screen : Rectangle { height: 32px; }
 
             if player-active : CloudStreamPlayer {
                 vertical-stretch: 1;
@@ -875,6 +886,8 @@ export component AppWindow inherits Window {
             if !player-active && (showing-detail || active-tab != 4) : ScrollView {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
+                // The 320px hero has left the 32px title bar area
+                changed content-y => { page-scrolled = self.content-y <= -288px; }
 
                 VerticalLayout {
                     padding-bottom: 32px;
@@ -1421,48 +1434,40 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Toast overlay
-    if toast-message != "" : Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: parent.height - (player-active ? 104px : 28px) - self.height;
-        width: toast-content.preferred-width;
-        height: Math.max(36px, toast-content.preferred-height);
-        border-radius: 18px;
-        background: toast-ta.has-hover ? Theme.elevated : Theme.surface;
-        border-width: 1px;
-        border-color: Theme.border;
-        drop-shadow-blur: 16px;
-        drop-shadow-color: #00000060;
-        drop-shadow-offset-y: 4px;
-        toast-ta := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { toast-message = ""; }
-        }
-        toast-content := HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 16px;
-            padding-top: 8px;
-            padding-bottom: 8px;
-            spacing: 8px;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 3px;
-                    background: Theme.primary;
-                }
-            }
-            Text {
-                max-width: 400px;
-                text: toast-message;
-                color: Theme.text;
-                font-size: 12px;
-                font-weight: 500;
-                vertical-alignment: center;
-                wrap: word-wrap;
-            }
-        }
+    Toast {
+        message: toast-message;
+        // Above the player's bottom controls
+        y: parent.height - (player-active ? 104px : 12px) - self.height;
+        dismissed => { toast-message = ""; }
+    }
+
+    if splash-active : Splash {
+        finished => { splash-active = false; }
+    }
+
+    // Keeps scrolled home content from running under the window buttons
+    if on-home && !root.full-screen && !splash-active : Rectangle {
+        x: 80px;
+        y: 0px;
+        width: parent.width - 80px;
+        height: 32px;
+        background: Theme.bg;
+        opacity: page-scrolled ? 1 : 0;
+        animate opacity { duration: 150ms; }
+    }
+
+    // Over the video it comes and goes with the player controls.
+    if !root.full-screen && (splash-active || !player-active || (player-controls-visible && !player-locked && !player-episodes-open)) : TitleBar {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        fg: player-active ? #ffffff : Theme.text;
+        maximized: root.maximized;
+        drag-inset: player-active ? 80px : 0px; // the player's back button
+        minimize => { root.minimize-window(); }
+        toggle-maximize => { root.maximized = !root.maximized; }
+        close => { root.close(); }
+        pointer-moved => { if player-active { root.player-user-interaction(); } }
     }
     }
 }

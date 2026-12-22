@@ -383,6 +383,25 @@ fn spawn_posters(
     }
 }
 
+/// Short messages in CloudStream's wording. The full error goes to stderr.
+/// `None` when the user cancelled, which needs no message.
+fn error_toast(headline: &str, err: &RustStreamError) -> Option<String> {
+    eprintln!("{headline}: {err}");
+    use RustStreamError::*;
+    let (ErrorLoading(reason) | Network(reason) | Parse(reason) | NotFound(reason) | Unsupported(reason)) = err;
+    if reason.ends_with("cancelled by user") {
+        return None;
+    }
+    Some(match (headline, err) {
+        (LINKS_FAILED, NotFound(_)) => "No Links Found".into(),
+        // The reasons are per link and technical; another source is the answer to all of them.
+        (LINKS_FAILED, _) => headline.into(),
+        _ => format!("{headline}\n{reason}"),
+    })
+}
+
+const LINKS_FAILED: &str = "Error Loading Links";
+
 fn set_timed_toast(ui: &AppWindow, msg: SharedString) {
     ui.set_toast_message(msg.clone());
     let weak = ui.as_weak();
@@ -1143,6 +1162,12 @@ fn dispatch_async(
     open_detail: bool,
     toast: Option<String>,
 ) {
+    let headline = match &event {
+        AppEvent::PlayEpisode { .. } | AppEvent::SelectLink { .. } => LINKS_FAILED.to_string(),
+        AppEvent::InstallPlugin { internal_name, .. } => format!("Could not load {internal_name}"),
+        AppEvent::StartDownload { .. } => "Download Failed".into(),
+        _ => "Error".into(),
+    };
     let play_data = match &event {
         AppEvent::PlayEpisode { data, .. } => Some(data.clone()),
         _ => None,
@@ -1228,13 +1253,15 @@ fn dispatch_async(
                 });
             }
             Err(err) => {
-                let msg = err.to_string();
+                let msg = error_toast(&headline, &err);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak_c.upgrade() {
                         if play_gen.is_some() {
                             ui.set_sources_loading(false);
                         }
-                        set_timed_toast(&ui, msg.into());
+                        if let Some(msg) = msg {
+                            set_timed_toast(&ui, msg.into());
+                        }
                     }
                 });
             }
@@ -1600,7 +1627,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     status: ruststream_storage::WatchStatus::Watching,
                 },
                 false,
-                Some("Updated library bookmark".into()),
+                Some("Library Updated".into()),
             );
         });
     }
@@ -1617,7 +1644,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let trimmed = raw.trim().to_string();
             if trimmed.is_empty() {
                 if let Some(ui) = weak.upgrade() {
-                    set_timed_toast(&ui, "Please enter a repository URL".into());
+                    set_timed_toast(&ui, "Enter a repository URL".into());
                 }
                 return;
             }
@@ -1626,7 +1653,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 ui.set_repo_loading(true);
-                ui.set_toast_message("Loading repository...".into());
+                ui.set_toast_message("Loading repository…".into());
             }
             let h_c = h.clone();
             let ctrl_cc = Arc::clone(&ctrl_c);
@@ -1654,12 +1681,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 sync_state_to_ui(&ui, &state, &cache_ui, false, link_idx);
                                 ui.set_repo_loading(false);
                                 ui.set_repo_url_input("".into());
-                                set_timed_toast(&ui, "Repository added".into());
+                                set_timed_toast(&ui, "Repository Added".into());
                             }
                         });
                     }
                     Ok(Err(err)) => {
-                        let msg = format!("Add repo failed: {err}");
+                        let msg = error_toast("Could not add repository", &err).unwrap_or_default();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak_c.upgrade() {
                                 ui.set_repo_loading(false);
@@ -1671,7 +1698,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak_c.upgrade() {
                                 ui.set_repo_loading(false);
-                                set_timed_toast(&ui, "Add repo timed out".into());
+                                set_timed_toast(&ui, "Repository not found, check the URL and try VPN".into());
                             }
                         });
                     }
@@ -1697,7 +1724,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &sess_c,
                 AppEvent::RemoveRepo { url: url.into() },
                 false,
-                Some("Repository removed".into()),
+                Some("Repository Deleted".into()),
             );
         });
     }
@@ -1724,7 +1751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sha256: if sha.is_empty() { None } else { Some(sha) },
                 },
                 false,
-                Some("Plugin installed".into()),
+                Some("Plugin Loaded".into()),
             );
         });
     }
@@ -1748,7 +1775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     internal_name: internal_name.into(),
                 },
                 false,
-                Some("Plugin uninstalled".into()),
+                Some("Plugin Deleted".into()),
             );
         });
     }
@@ -1975,13 +2002,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = app_data_dir().join("ruststream-backup.json");
             let msg = match ctrl_c.storage().export_backup() {
                 Ok(json) => match std::fs::write(&path, json) {
-                    Ok(()) => format!("Exported backup to {}", path.display()),
-                    Err(e) => format!("Backup write failed: {e}"),
+                    Ok(()) => format!("Backup Saved\n{}", path.display()),
+                    Err(e) => format!("Error backing up\n{e}"),
                 },
-                Err(e) => format!("Backup export failed: {e}"),
+                Err(e) => format!("Error backing up\n{e}"),
             };
             if let Some(ui) = weak.upgrade() {
-                ui.set_toast_message(msg.into());
+                set_timed_toast(&ui, msg.into());
             }
         });
     }
@@ -1998,7 +2025,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(json) => {
                     if let Err(e) = ctrl_c.storage().import_backup(&json) {
                         if let Some(ui) = weak.upgrade() {
-                            ui.set_toast_message(format!("Import failed: {e}").into());
+                            set_timed_toast(&ui, format!("Could not restore backup\n{e}").into());
                         }
                         return;
                     }
@@ -2015,12 +2042,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &sess_c,
                         AppEvent::RefreshLibrary,
                         false,
-                        Some("Backup restored".into()),
+                        Some("Backup Restored".into()),
                     );
                 }
-                Err(e) => {
+                Err(_) => {
                     if let Some(ui) = weak.upgrade() {
-                        ui.set_toast_message(format!("No backup found: {e}").into());
+                        set_timed_toast(&ui, "No backup found".into());
                     }
                 }
             }
@@ -2068,7 +2095,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     filename: filename.into(),
                 },
                 false,
-                Some("Download complete".into()),
+                Some("Download Done".into()),
             );
         });
     }
@@ -2263,6 +2290,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 false,
                 Some(format!("Resize: {next:?}")),
             );
+        });
+    }
+    {
+        // Not `root.minimized = true` in Slint: a running animation resets that before it is applied.
+        let weak = ui.as_weak();
+        ui.on_minimize_window(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().set_minimized(true);
+            }
         });
     }
     {
@@ -2820,10 +2856,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err = state.playback.last_error.clone();
                             let previous = std::mem::replace(&mut *shown_error.lock().unwrap(), err.clone());
                             if let Some(err) = err.filter(|e| previous.as_ref() != Some(e)) {
-                                set_timed_toast(
-                                    &ui,
-                                    format!("Playback failed: {err}. Try another source.").into(),
-                                );
+                                eprintln!("Source error: {err}");
+                                set_timed_toast(&ui, "Source error\nTry another source".into());
                             }
                             // Advance once per ended episode: the player keeps reporting the end
                             // for as long as the next episode is loading.
@@ -2850,11 +2884,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_skip_chapter, build_track_items, change_setting, download_item, format_ms, language_name, link_item, model_rc, same_items,
+        active_skip_chapter, build_track_items, change_setting, download_item, error_toast, format_ms, language_name, link_item, model_rc, same_items,
         seek_target,
     };
+    use ruststream_core::error::RustStreamError;
     use ruststream_core::models::ExtractorLink;
     use ruststream_player::{MediaTrack, VideoChapter};
+
+    #[test]
+    fn error_toasts_are_short_and_skip_user_cancels() {
+        let failed = RustStreamError::ErrorLoading("no working links: network error: HTTP 403".into());
+        assert_eq!(error_toast(super::LINKS_FAILED, &failed).as_deref(), Some("Error Loading Links"));
+        let none = RustStreamError::NotFound("no playable links".into());
+        assert_eq!(error_toast(super::LINKS_FAILED, &none).as_deref(), Some("No Links Found"));
+        let android = RustStreamError::Unsupported(".cs3 plugins are only supported on Android".into());
+        assert_eq!(
+            error_toast("Could not load Foo", &android).as_deref(),
+            Some("Could not load Foo\n.cs3 plugins are only supported on Android")
+        );
+        let cancelled = RustStreamError::ErrorLoading("plugin installation cancelled by user".into());
+        assert_eq!(error_toast("Could not load Foo", &cancelled), None);
+    }
 
     #[test]
     fn unchanged_lists_are_not_replaced() {

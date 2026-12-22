@@ -481,3 +481,151 @@ export component PosterGrid inherits Rectangle {
         clicked => { root.opened(card); }
     }
 }
+
+component CaptionButton inherits Rectangle {
+    in property <string> icon-path; // stroked on a 10x10 grid
+    in property <string> name;
+    in property <color> fg;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 46px;
+    background: !(ta.has-hover || ta.pressed) ? transparent
+              : (danger ? (ta.pressed ? #b3271a : #c42b1c) : fg.with-alpha(ta.pressed ? 0.16 : 0.1));
+    animate background { duration: 120ms; }
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: danger && ta.has-hover ? #ffffff : fg;
+        stroke-width: 1px;
+        commands: icon-path;
+    }
+    ta := Press {
+        name: root.name;
+        mouse-cursor: default;
+        ring-color: fg;
+        ring-offset: -2px;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Replaces the system title bar: drag to move, double-click to maximize.
+export component TitleBar inherits Rectangle {
+    in property <color> fg: Theme.text;
+    in property <bool> maximized;
+    in property <length> drag-inset: 0px; // left part that stays with the content below
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+    callback pointer-moved();
+
+    height: 32px;
+
+    WindowMoveArea {
+        x: drag-inset;
+        width: Math.max(0px, parent.width - drag-inset - buttons.width);
+        TouchArea {
+            double-clicked => { root.toggle-maximize(); }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.move { root.pointer-moved(); }
+            }
+        }
+    }
+    buttons := HorizontalLayout {
+        x: parent.width - self.width;
+        width: self.preferred-width;
+        CaptionButton {
+            name: "Minimize";
+            fg: root.fg;
+            icon-path: "M0 5H10";
+            clicked => { root.minimize(); }
+        }
+        CaptionButton {
+            name: root.maximized ? "Restore" : "Maximize";
+            fg: root.fg;
+            icon-path: root.maximized ? "M0 2.5H7.5V10H0ZM2.5 2.5V0H10V7.5H7.5" : "M0 0H10V10H0Z";
+            clicked => { root.toggle-maximize(); }
+        }
+        CaptionButton {
+            name: "Close";
+            fg: root.fg;
+            danger: true;
+            icon-path: "M0 0L10 10M10 0L0 10";
+            clicked => { root.close(); }
+        }
+    }
+}
+
+// Launch screen: the logo settles in, holds, then fades to the app. A click skips it.
+export component Splash inherits Rectangle {
+    callback finished();
+    property <int> phase: 0; // 0 = hidden, 1 = shown, 2 = fading out
+
+    background: Theme.bg;
+    opacity: phase == 2 ? 0 : 1;
+    animate opacity { duration: 280ms; easing: ease-out; }
+
+    Timer {
+        interval: phase == 0 ? 50ms : (phase == 1 ? 1400ms : 300ms);
+        running: true;
+        triggered => {
+            if phase == 2 { root.finished(); } else { phase += 1; }
+        }
+    }
+    TouchArea {
+        clicked => { phase = 2; }
+    }
+    Image {
+        source: @image-url("../../../../logo.svg");
+        width: 144px;
+        height: 144px;
+        y: (parent.height - self.height) / 2 - 28px;
+        opacity: phase == 0 ? 0 : 1;
+        transform-scale: phase == 0 ? 0.86 : 1;
+        animate opacity { duration: 320ms; easing: ease-out; }
+        animate transform-scale { duration: 700ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    }
+    Text {
+        text: "RustStream";
+        color: Theme.text;
+        font-size: 30px;
+        font-weight: 700;
+        y: parent.height / 2 + (phase == 0 ? 64px : 54px);
+        opacity: phase == 0 ? 0 : 1;
+        animate y { delay: 160ms; duration: 520ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        animate opacity { delay: 160ms; duration: 320ms; easing: ease-out; }
+    }
+}
+
+// CloudStream's toast.xml: a plain card with 10dp corners and 20dp padding, no icon or border.
+export component Toast inherits Rectangle {
+    in property <string> message; // "" = hidden
+    callback dismissed();
+    property <string> shown; // keeps the text while fading out
+
+    changed message => { if message != "" { shown = message; } }
+
+    width: label.preferred-width + 40px;
+    height: label.preferred-height + 40px;
+    border-radius: 10px;
+    background: Theme.elevated; // toast.xml uses the page colour, which would hide the card here
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: #000000a0;
+    opacity: message != "" ? 1 : 0;
+    animate opacity { duration: 200ms; easing: ease-out; }
+
+    label := Text {
+        max-width: 480px;
+        text: shown;
+        color: Theme.text;
+        font-size: 14px;
+        wrap: word-wrap;
+    }
+    TouchArea {
+        enabled: message != "";
+        clicked => { root.dismissed(); }
+    }
+}
