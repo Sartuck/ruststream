@@ -26,6 +26,12 @@ chmod u+w "$frameworks/libmpv.2.dylib"
 # stdin is closed because dylibbundler asks for a folder when it cannot find a library.
 dylibbundler -b -of -x "$frameworks/libmpv.2.dylib" -d "$frameworks" -p @executable_path/../Frameworks/ </dev/null
 
+install_name_tool -id @executable_path/../Frameworks/libmpv.2.dylib "$frameworks/libmpv.2.dylib"
+# dylibbundler can add its rpath twice, which macOS refuses to load. Nothing uses it: see the check below.
+for lib in "$frameworks"/*; do
+    while install_name_tool -delete_rpath @executable_path/../Frameworks/ "$lib" 2>/dev/null; do :; done
+done
+
 # Homebrew's libraries only run on the macOS version they were built for, or newer.
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$app/Contents/Info.plist" <<EOF
