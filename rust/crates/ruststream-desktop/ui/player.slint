@@ -52,6 +52,7 @@ export component Pressable inherits TouchArea {
     in property <color> ring-color: PlayerTheme.white;
     in property <bool> checkable: false;
     in property <bool> checked: false;
+    out property <bool> focused: fs.has-focus;
 
     mouse-cursor: pointer;
     accessible-role: button;
@@ -92,6 +93,7 @@ component VideoButton inherits Rectangle {
     in property <length> btn-height: 40px;
     in property <bool> active: false;
     in property <bool> btn-enabled: true;
+    in property <float> tip-anchor: 0.5; // 0 = tooltip flush left, 1 = flush right, for buttons at a window edge
     callback clicked();
 
     height: btn-height;
@@ -99,7 +101,7 @@ component VideoButton inherits Rectangle {
     horizontal-stretch: 0;
     border-radius: 4px;
     background: ta.pressed ? PlayerTheme.video-button-ripple
-              : (active ? #ffffff1a : (ta.has-hover ? #ffffff14 : transparent));
+              : (active ? #ffffff40 : (ta.has-hover ? #ffffff14 : transparent));
     animate background { duration: 120ms; }
 
     content := HorizontalLayout {
@@ -134,6 +136,22 @@ component VideoButton inherits Rectangle {
         checkable: root.checkable;
         checked: root.active;
         clicked => { root.clicked(); }
+    }
+
+    // Icon-only buttons show their name on hover or keyboard focus
+    if label == "" && (ta.has-hover || ta.focused) : Rectangle {
+        width: tip.preferred-width + 16px;
+        height: 26px;
+        x: (parent.width - self.width) * tip-anchor;
+        y: -30px;
+        border-radius: 4px;
+        background: #111111e6;
+        tip := Text {
+            text: root.name;
+            color: PlayerTheme.white;
+            font-size: 13px;
+            font-weight: 500;
+        }
     }
 }
 
@@ -920,14 +938,14 @@ export component CloudStreamPlayer inherits Rectangle {
         HorizontalLayout {
             height: 30px;
             padding-left: 20px;
-            padding-right: 20px;
+            padding-right: 10px;
             spacing: 12px;
 
             Text {
                 text: dragging-seek ? PlayerFormat.time(scrub * duration-ms) : position-text;
                 color: PlayerTheme.white;
                 font-size: 14px;
-                horizontal-alignment: right;
+                horizontal-alignment: left;
                 vertical-alignment: center;
                 min-width: 52px;
             }
@@ -1058,20 +1076,24 @@ export component CloudStreamPlayer inherits Rectangle {
                 icon: fullscreen ? @image-url("icons/ic_baseline_fullscreen_exit_24.svg") : @image-url("icons/ic_baseline_fullscreen_24.svg");
                 icon-size: 24px;
                 name: fullscreen ? "Exit full screen" : "Full screen";
+                tip-anchor: 1;
                 btn-height: 30px;
                 btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.toggle-fullscreen(); }
             }
         }
 
-        // 7b. Button row
+        // 7b. Button row: view settings left, streams and episode actions right.
+        // 10px here plus the buttons' own 10px lines the icons up with the progress row.
         HorizontalLayout {
-            alignment: center;
+            padding-left: 10px;
+            padding-right: 10px;
             spacing: 4px;
 
             VideoButton {
                 icon: @image-url("icons/video_locked.svg");
-                label: "Lock";
+                name: "Lock controls";
+                tip-anchor: 0;
                 btn-enabled: chrome-active;
                 clicked => { root.toggle-lock(); }
             }
@@ -1092,9 +1114,10 @@ export component CloudStreamPlayer inherits Rectangle {
                     active-dialog = active-dialog == 2 ? 0 : 2;
                 }
             }
+            Rectangle { horizontal-stretch: 1; }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_playlist_play_24.svg");
-                label: "Source";
+                name: "Source";
                 btn-enabled: chrome-active;
                 clicked => {
                     root.user-interaction();
@@ -1110,7 +1133,7 @@ export component CloudStreamPlayer inherits Rectangle {
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_equalizer_24.svg");
-                label: "Tracks";
+                name: "Tracks";
                 btn-enabled: chrome-active;
                 clicked => {
                     root.user-interaction();
@@ -1127,7 +1150,7 @@ export component CloudStreamPlayer inherits Rectangle {
             }
             if active-sub-id >= 0 : VideoButton {
                 icon: @image-url("icons/ic_baseline_subtitles_24.svg");
-                label: "Sub Delay";
+                name: "Subtitle delay";
                 btn-enabled: chrome-active;
                 clicked => {
                     root.user-interaction();
@@ -1141,7 +1164,7 @@ export component CloudStreamPlayer inherits Rectangle {
             }
             VideoButton {
                 icon: @image-url("icons/ic_compressor_24.svg");
-                label: "Compressor";
+                name: "Audio compressor";
                 btn-enabled: chrome-active;
                 checkable: true;
                 active: compressor-enabled;
