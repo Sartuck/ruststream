@@ -17,4 +17,12 @@ pub enum RustStreamError {
 
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+
+    #[error("Cloudflare verification needed for {}", without_query(.0))]
+    CloudflareChallenge(String),
+}
+
+// Query strings carry tokens; keep them out of messages and logs.
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
 }

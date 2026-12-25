@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -20,23 +21,34 @@ pub struct ProviderSession {
 
 impl ProviderSession {
     pub fn apply_to_headers(&self, headers: &mut HashMap<String, String>) {
+        // A clearance cookie only works with the exact User-Agent of the browser that earned it.
         if !self.user_agent.is_empty() {
-            headers
-                .entry("User-Agent".to_string())
-                .or_insert_with(|| self.user_agent.clone());
+            headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
+            headers.insert("User-Agent".to_string(), self.user_agent.clone());
         }
         if !self.cookies.is_empty() {
-            let cookie_str: String = self
-                .cookies
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            headers
-                .entry("Cookie".to_string())
-                .or_insert(cookie_str);
+            let mut pairs = Vec::new();
+            headers.retain(|k, v| {
+                if !k.eq_ignore_ascii_case("cookie") {
+                    return true;
+                }
+                pairs.extend(v.split(';').map(str::trim).filter(|pair| {
+                    let name = pair.split('=').next().unwrap_or("").trim();
+                    !pair.is_empty() && !self.cookies.contains_key(name)
+                }).map(str::to_string));
+                false
+            });
+            pairs.extend(self.cookies.iter().map(|(k, v)| format!("{k}={v}")));
+            headers.insert("Cookie".to_string(), pairs.join("; "));
         }
     }
+}
+
+/// Cloudflare's documented marker for a response that is a challenge page.
+pub fn is_cloudflare_challenge(headers: &HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
 }
 
 /// Configuration for `HttpClient`.
@@ -49,6 +61,8 @@ pub struct HttpConfig {
     pub doh_provider: DohProvider,
     pub proxy_url: Option<String>,
     pub use_system_proxy: bool,
+    /// Fetch raw GitHub files through jsDelivr, for networks that block GitHub.
+    pub github_proxy: bool,
 }
 
 impl Default for HttpConfig {
@@ -61,6 +75,7 @@ impl Default for HttpConfig {
             doh_provider: DohProvider::None,
             proxy_url: None,
             use_system_proxy: true,
+            github_proxy: false,
         }
     }
 }
@@ -71,6 +86,7 @@ pub struct HttpClient {
     inner: Client,
     max_retries: u32,
     max_bytes: usize,
+    github_proxy: bool,
 }
 
 impl HttpClient {
@@ -102,7 +118,13 @@ impl HttpClient {
             inner,
             max_retries: config.max_retries,
             max_bytes: config.max_bytes,
+            github_proxy: config.github_proxy,
         })
+    }
+
+    fn route<'a>(&self, url: &'a str) -> Cow<'a, str> {
+        let mirrored = self.github_proxy.then(|| jsdelivr_url(url)).flatten();
+        mirrored.map_or(Cow::Borrowed(url), Cow::Owned)
     }
 
     pub async fn get_text(
@@ -114,10 +136,19 @@ impl HttpClient {
     }
 
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, RustStreamError> {
+        self.get_bytes_with(url, &HashMap::new()).await
+    }
+
+    pub async fn get_bytes_with(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<Vec<u8>, RustStreamError> {
         let safe = redact_url(url);
         let mut resp = self
             .inner
-            .get(url)
+            .get(self.route(url).as_ref())
+            .headers(build_header_map(Some(headers))?)
             .send()
             .await
             .map_err(|e| RustStreamError::Network(format!("request failed for {safe}: {}", format_reqwest_error(e))))?;
@@ -202,12 +233,15 @@ impl HttpClient {
         let mut last_err = None;
 
         for attempt in 0..=self.max_retries {
-            let req = self.inner.request(method.clone(), url).headers(header_map.clone());
+            let req = self.inner.request(method.clone(), self.route(url).as_ref()).headers(header_map.clone());
             let req = configure(req);
 
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
+                    if is_cloudflare_challenge(resp.headers()) {
+                        return Err(RustStreamError::CloudflareChallenge(resp.url().to_string()));
+                    }
                     if status.is_success() {
                         return resp.text().await.map_err(|e| {
                             RustStreamError::Network(format!("failed reading response body: {e}"))
@@ -237,6 +271,14 @@ impl HttpClient {
 
         Err(last_err.unwrap_or_else(|| RustStreamError::Network("unknown HTTP failure".into())))
     }
+}
+
+fn jsdelivr_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://raw.githubusercontent.com/")?;
+    let mut parts = path.splitn(3, '/');
+    let (owner, repo, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    let (branch, file) = rest.strip_prefix("refs/heads/").unwrap_or(rest).split_once('/')?;
+    Some(format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{file}"))
 }
 
 fn is_idempotent(method: &Method) -> bool {
@@ -290,12 +332,49 @@ mod tests {
     use ruststream_core::error::RustStreamError;
 
     #[test]
+    fn github_files_map_to_jsdelivr() {
+        let raw = "https://raw.githubusercontent.com/a/b/refs/heads/main/x/repo.json";
+        assert_eq!(jsdelivr_url(raw).unwrap(), "https://cdn.jsdelivr.net/gh/a/b@main/x/repo.json");
+        assert!(jsdelivr_url("https://github.com/a/b").is_none());
+        assert!(jsdelivr_url("https://raw.githubusercontent.com/a/b/main").is_none());
+    }
+
+    #[test]
     fn doh_provider_urls_match_expected_endpoints() {
         assert_eq!(DohProvider::None.endpoint(), None);
         assert_eq!(DohProvider::Cloudflare.endpoint(), Some("https://cloudflare-dns.com/dns-query"));
         assert_eq!(DohProvider::Google.endpoint(), Some("https://dns.google/dns-query"));
         assert_eq!(DohProvider::Quad9.endpoint(), Some("https://dns.quad9.net/dns-query"));
         assert_eq!(DohProvider::AdGuard.endpoint(), Some("https://dns.adguard-dns.com/dns-query"));
+    }
+
+    #[test]
+    fn only_the_cf_mitigated_header_marks_a_challenge() {
+        let mut headers = HeaderMap::new();
+        headers.insert("server", HeaderValue::from_static("cloudflare"));
+        assert!(!is_cloudflare_challenge(&headers));
+        headers.insert("cf-mitigated", HeaderValue::from_static("challenge"));
+        assert!(is_cloudflare_challenge(&headers));
+    }
+
+    #[test]
+    fn session_replaces_user_agent_and_merges_cookies() {
+        let session = ProviderSession {
+            user_agent: "Browser/1".into(),
+            cookies: HashMap::from([("cf_clearance".into(), "new".into())]),
+        };
+        let mut headers = HashMap::from([
+            ("user-agent".to_string(), "Plugin/1".to_string()),
+            ("cookie".to_string(), "lang=en; cf_clearance=old".to_string()),
+        ]);
+        session.apply_to_headers(&mut headers);
+        assert_eq!(
+            headers,
+            HashMap::from([
+                ("User-Agent".to_string(), "Browser/1".to_string()),
+                ("Cookie".to_string(), "lang=en; cf_clearance=new".to_string()),
+            ])
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod catalog;
+#[cfg(windows)]
+mod challenge;
 mod episodes;
+mod ext;
+mod lang;
 mod spec;
 mod theme;
 
@@ -90,6 +94,8 @@ impl InstallConfirmer for UiInstallConfirmer {
 }
 
 fn apply_theme(ui: &AppWindow, settings: &Settings) {
+    lang::select(&settings.language);
+    ui.global::<Tr>().set_language(settings.language.clone().into());
     let sys_dark = true;
     let p = theme::palette_for(settings.theme, settings.accent, sys_dark);
     let t = ui.global::<Theme>();
@@ -140,7 +146,6 @@ fn change_setting(settings: &mut Settings, key: &str, value: &str) -> bool {
         "swipe" => settings.swipe_gestures_enabled = !settings.swipe_gestures_enabled,
         "doubletap" => settings.double_tap_seek_enabled = !settings.double_tap_seek_enabled,
         "doh" => settings.doh_provider = value.into(),
-        "profile" => settings.active_profile = value.into(),
         "layout" => {
             settings.layout = match value {
                 "Auto" => AppLayout::Auto,
@@ -172,27 +177,6 @@ fn change_setting(settings: &mut Settings, key: &str, value: &str) -> bool {
         _ => return false,
     }
     true
-}
-
-/// "Name" and "12.3 of 45.6 MB · Downloading" for the downloads screen.
-fn download_item(d: &ruststream_downloads::DownloadJob) -> DownloadItem {
-    use ruststream_downloads::DownloadState;
-    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / 1_000_000.0);
-    let size = match d.total_bytes {
-        Some(total) if d.state != DownloadState::Completed => {
-            format!("{} of {} MB", mb(d.downloaded_bytes), mb(total))
-        }
-        _ => format!("{} MB", mb(d.downloaded_bytes)),
-    };
-    let state = match &d.state {
-        DownloadState::Failed(e) => format!("Failed: {e}"),
-        other => format!("{other:?}"),
-    };
-    let name = d.dest_path.file_name().map(|n| n.to_string_lossy().into_owned());
-    DownloadItem {
-        name: name.unwrap_or_else(|| d.url.clone()).into(),
-        status: format!("{size} · {state}").into(),
-    }
 }
 
 fn app_data_dir() -> PathBuf {
@@ -293,6 +277,7 @@ fn collect_poster_urls(state: &AppState) -> Vec<String> {
             }
         }
     }
+    urls.extend(ext::extra_posters(state).into_iter().filter(|u| u.starts_with("http")));
     urls.into_iter().collect()
 }
 
@@ -388,19 +373,129 @@ fn spawn_posters(
 fn error_toast(headline: &str, err: &RustStreamError) -> Option<String> {
     eprintln!("{headline}: {err}");
     use RustStreamError::*;
-    let (ErrorLoading(reason) | Network(reason) | Parse(reason) | NotFound(reason) | Unsupported(reason)) = err;
+    let reason = match err {
+        CloudflareChallenge(_) => "Cloudflare check not completed",
+        ErrorLoading(r) | Network(r) | Parse(r) | NotFound(r) | Unsupported(r) => r,
+    };
     if reason.ends_with("cancelled by user") {
         return None;
     }
     Some(match (headline, err) {
         (LINKS_FAILED, NotFound(_)) => "No Links Found".into(),
         // The reasons are per link and technical; another source is the answer to all of them.
-        (LINKS_FAILED, _) => headline.into(),
+        (LINKS_FAILED, e) if !matches!(e, CloudflareChallenge(_)) => headline.into(),
         _ => format!("{headline}\n{reason}"),
     })
 }
 
 const LINKS_FAILED: &str = "Error Loading Links";
+
+/// The app's main window. The class (winit's default) keeps a folder window named "RustStream" from matching.
+#[cfg(windows)]
+fn main_hwnd() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::{w, Win32::UI::WindowsAndMessaging::FindWindowW};
+    unsafe { FindWindowW(w!("Window Class"), w!("RustStream")) }
+}
+
+/// Take the lock that marks the running instance; it lasts as long as the returned file is open.
+/// `None` means another instance holds it.
+fn lock_instance(data_dir: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::File::create(data_dir.join("instance.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+const LOG_FILE: &str = "ruststream.log";
+
+/// The released app has no console, so errors go to a file that is new with every start.
+fn log_to_file(_data_dir: &std::path::Path) {
+    #[cfg(all(windows, not(debug_assertions)))]
+    if let Ok(file) = std::fs::File::create(_data_dir.join(LOG_FILE)) {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) };
+    }
+}
+
+/// Bring the window of the running instance to the front.
+fn focus_running_instance() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        let hwnd = main_hwnd();
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Turn the system's maximize and restore animations for the main window on or off.
+fn set_window_transitions(_on: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+        let disabled = i32::from(!_on);
+        DwmSetWindowAttribute(main_hwnd(), DWMWA_TRANSITIONS_FORCEDISABLED as u32, (&raw const disabled).cast(), 4);
+    }
+}
+
+/// While a maximized window is full screen, make the monitor its normal size, so it never shows at
+/// the real one on the way in or out. `false` puts the real one back.
+fn set_monitor_as_normal_size(_on: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use std::cell::Cell;
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT};
+        thread_local!(static SAVED: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) });
+
+        let hwnd = main_hwnd();
+        if !_on {
+            if let Some(saved) = SAVED.take() {
+                SetWindowPlacement(hwnd, &saved);
+            }
+            return;
+        }
+        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetWindowPlacement(hwnd, &mut placement) != 0
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0
+        {
+            SAVED.set(Some(placement));
+            placement.rcNormalPosition = monitor.rcMonitor;
+            SetWindowPlacement(hwnd, &placement);
+        }
+    }
+}
+
+/// Windows keeps a maximized frameless window above the taskbar even in full screen,
+/// so leave the maximized state first and return to it afterwards.
+fn set_fullscreen(ui: &AppWindow, on: bool) {
+    let window = ui.window();
+    if on == window.is_fullscreen() {
+        return;
+    }
+    set_window_transitions(false);
+    if on {
+        ui.set_restore_maximized(window.is_maximized());
+        if window.is_maximized() {
+            set_monitor_as_normal_size(true);
+            window.set_maximized(false);
+        }
+        window.set_fullscreen(true);
+    } else {
+        window.set_fullscreen(false);
+        if ui.get_restore_maximized() {
+            window.set_maximized(true);
+            set_monitor_as_normal_size(false);
+        }
+    }
+    set_window_transitions(true);
+}
 
 fn set_timed_toast(ui: &AppWindow, msg: SharedString) {
     ui.set_toast_message(msg.clone());
@@ -434,15 +529,7 @@ fn sync_state_to_ui(
     ui.set_providers(model_rc(providers));
     ui.set_active_provider(state.active_provider.clone().unwrap_or_default().into());
 
-    let to_card = |item: &ruststream_core::models::SearchResponse| MediaCard {
-        name: item.name.clone().into(),
-        url: item.url.clone().into(),
-        api_name: item.api_name.clone().into(),
-        media_type: format!("{:?}", item.tv_type).into(),
-        quality: item.quality.clone().unwrap_or_default().into(),
-        year: item.year.map(|y| y.to_string()).unwrap_or_default().into(),
-        poster: cached_poster(cache, item.poster_url.as_deref()),
-    };
+    let to_card = |item: &ruststream_core::models::SearchResponse| ext::to_card(cache, item);
 
     use ruststream_core::models::TvType;
     let home_buckets: [(&str, fn(TvType) -> bool); 7] = [
@@ -497,7 +584,7 @@ fn sync_state_to_ui(
     };
 
     let mut hero_source: Option<&ruststream_core::models::SearchResponse> = None;
-    let home_rows: Vec<HomeRow> = state
+    let mut home_rows: Vec<HomeRow> = state
         .home
         .as_ref()
         .map(|h| {
@@ -563,53 +650,12 @@ fn sync_state_to_ui(
     } else {
         ui.set_has_hero(false);
     }
+    if filter_pred.is_none() {
+        home_rows.splice(0..0, ext::continue_row(state, cache));
+    }
     ui.set_home_rows(model_rc(home_rows));
 
-    let search_cards: Vec<MediaCard> = state
-        .search_results
-        .iter()
-        .map(|item| MediaCard {
-            name: item.name.clone().into(),
-            url: item.url.clone().into(),
-            api_name: item.api_name.clone().into(),
-            media_type: format!("{:?}", item.tv_type).into(),
-            quality: item.quality.clone().unwrap_or_default().into(),
-            year: item.year.map(|y| y.to_string()).unwrap_or_default().into(),
-            poster: cached_poster(cache, item.poster_url.as_deref()),
-        })
-        .collect();
-    ui.set_search_results(model_rc(search_cards));
-
-    let status_filter = match ui.get_library_filter() {
-        1 => Some(WatchStatus::Watching),
-        2 => Some(WatchStatus::Completed),
-        3 => Some(WatchStatus::OnHold),
-        4 => Some(WatchStatus::Dropped),
-        5 => Some(WatchStatus::PlanToWatch),
-        _ => None,
-    };
-    let bookmark_cards: Vec<MediaCard> = state
-        .bookmarks
-        .iter()
-        .filter(|b| status_filter.is_none_or(|s| b.watch_status == s))
-        .map(|b| MediaCard {
-            name: b.name.clone().into(),
-            url: b.url.clone().into(),
-            api_name: b.api_name.clone().into(),
-            media_type: format!("{:?}", b.tv_type).into(),
-            quality: format!("{:?}", b.watch_status).into(),
-            year: "".into(),
-            poster: cached_poster(cache, b.poster_url.as_deref()),
-        })
-        .collect();
-    ui.set_bookmarks(model_rc(bookmark_cards));
-
-    let downloads: Vec<DownloadItem> = state
-        .downloads
-        .iter()
-        .map(download_item)
-        .collect();
-    ui.set_downloads(model_rc(downloads));
+    ext::sync(ui, state, cache);
 
     let avail_plugins: Vec<PluginItem> = state
         .available_plugins
@@ -710,14 +756,13 @@ fn episode_view(ui: &AppWindow, state: &AppState, d: &LoadResponse) -> episodes:
         &ui.get_selected_season(),
         &ui.get_selected_episode_range(),
         &ui.get_selected_episode_sort(),
+        ext::shows_episode,
     )
 }
 
 fn sync_episode_view(ui: &AppWindow, state: &AppState, d: &LoadResponse, cache: &ImageCache) {
     let v = episode_view(ui, state, d);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |t| t.as_millis() as i64);
+    let now_ms = ext::now_ms();
     let rows: Vec<EpisodeRow> = v
         .rows
         .iter()
@@ -738,6 +783,7 @@ fn sync_episode_view(ui: &AppWindow, state: &AppState, d: &LoadResponse, cache: 
                 description: ep.description.as_deref().unwrap_or_default().trim().into(),
                 poster: cached_poster(cache, ep.poster_url.as_deref()),
                 large: has(&ep.poster_url) || has(&ep.description),
+                filler: ext::is_filler(number),
                 upcoming: ep.air_date.is_some_and(|t| t > now_ms),
                 progress: episodes::progress(ep, &d.url, &state.episode_progress),
                 data: ep.data.clone().into(),
@@ -817,12 +863,14 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
     let pb = &state.playback;
     ui.set_player_active(pb.active_url.is_some());
     ui.set_player_playing(pb.is_playing);
+    ui.global::<Ext>().set_direct(state.direct.is_some());
     ui.set_player_buffering(pb.buffering);
     ui.set_player_title(
         state
-            .detail
+            .direct
             .as_ref()
-            .map(|d| d.name.clone())
+            .map(|d| d.title.clone())
+            .or_else(|| state.detail.as_ref().map(|d| d.name.clone()))
             .unwrap_or_else(|| "Now Playing".into())
             .into(),
     );
@@ -838,6 +886,7 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
         state
             .detail
             .as_ref()
+            .filter(|_| state.direct.is_none())
             .map(|d| {
                 let mut parts = Vec::new();
                 if let Some(y) = d.year {
@@ -859,6 +908,7 @@ fn sync_playback_to_ui(ui: &AppWindow, state: &AppState) {
         .unwrap_or_default();
     ui.set_player_video_info(video_codec.into());
     let skip_label = active_skip_chapter(&pb.chapters, pb.position_ms)
+        .or_else(|| ext::online_segment(pb.position_ms, pb.duration_ms))
         .map(|(label, _)| label)
         .unwrap_or("");
     ui.set_player_skip_chapter_label(skip_label.into());
@@ -1279,6 +1329,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let data_dir = app_data_dir();
     std::fs::create_dir_all(&data_dir)?;
+    let Some(_instance_lock) = lock_instance(&data_dir)? else {
+        focus_running_instance();
+        return Ok(());
+    };
+    log_to_file(&data_dir);
     let db_path = data_dir.join("ruststream.db");
     let plugins_dir = data_dir.join("plugins");
 
@@ -1295,6 +1350,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ctrl = AppController::new_with_plugins_dir(storage, player, plugins_dir)
             .await?
             .with_install_confirmer(Arc::clone(&confirmer) as Arc<dyn InstallConfirmer>);
+        #[cfg(windows)]
+        let ctrl = ctrl.with_challenge_solver(Arc::new(challenge::WebViewSolver::new(
+            data_dir.clone(),
+        )));
         if ctrl.state().await.providers.is_empty() {
             ctrl.register_provider(Arc::new(SampleCatalog)).await;
         }
@@ -1310,6 +1369,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let image_cache: ImageCache = Arc::new(Mutex::new(HashMap::new()));
 
     let _ = slint::BackendSelector::new()
+        // Not the default OpenGL ES: on AMD drivers mpv fails to draw subtitles there.
+        .require_opengl()
         .renderer_name("femtovg".into())
         .select();
     let ui = AppWindow::new()?;
@@ -1325,6 +1386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     ui.set_player_engine_label(engine_label.into());
+    ui.global::<Tr>().on_t(|text, _| lang::t(&text).into());
     ui.global::<PlayerFormat>().on_time(|ms| format_ms(ms.max(0) as u64).into());
     apply_theme(&ui, &initial_state.settings);
     sync_state_to_ui(&ui, &initial_state, &image_cache, false, 0);
@@ -1384,6 +1446,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let rt_handle = rt.handle().clone();
+    let ctx = ext::Ctx {
+        rt: rt_handle.clone(),
+        ctrl: Arc::clone(&ctrl),
+        http: image_http.clone(),
+        cache: Arc::clone(&image_cache),
+        session: Arc::clone(&session),
+        ui: ui.as_weak(),
+    };
+    let mut repos_loading = None;
 
     if !initial_state.repos.is_empty() {
         let h_bg = rt_handle.clone();
@@ -1393,7 +1464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_bg = Arc::clone(&session);
         let weak_bg = ui.as_weak();
         let saved_repos = initial_state.repos.clone();
-        rt_handle.spawn(async move {
+        repos_loading = Some(rt_handle.spawn(async move {
             let mut latest = None;
             for repo_url in saved_repos {
                 if let Ok(Ok(state)) = tokio::time::timeout(
@@ -1419,7 +1490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-        });
+        }));
     }
 
     spawn_missing_posters(
@@ -1446,6 +1517,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let _downloads_timer = ext::start(&ctx, &ui, repos_loading);
+
     // Wire UI callbacks
     {
         let h = rt_handle.clone();
@@ -1455,6 +1528,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         ui.on_select_provider(move |provider| {
+            ext::home_opened();
             dispatch_async(
                 &h,
                 &ctrl_c,
@@ -1523,27 +1597,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
+        let ctx = ctx.clone();
         ui.on_run_search(move |query| {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::Search {
-                    query: query.into(),
-                    page: 1,
-                },
-                false,
-                None,
-            );
+            if let Some(ui) = ctx.ui.upgrade() {
+                ext::run_search(&ctx, &ui, &query, 1);
+            }
         });
     }
 
@@ -1608,29 +1666,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_toggle_bookmark(move || {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::ToggleBookmark {
-                    status: ruststream_storage::WatchStatus::Watching,
-                },
-                false,
-                Some("Library Updated".into()),
-            );
-        });
-    }
 
     {
         let h = rt_handle.clone();
@@ -1703,6 +1738,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                 }
+            });
+        });
+    }
+
+    {
+        let h = rt_handle.clone();
+        let ctrl_c = Arc::clone(&ctrl);
+        let cache_c = Arc::clone(&image_cache);
+        let sess_c = Arc::clone(&session);
+        let weak = ui.as_weak();
+        ui.on_refresh_plugins(move || {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_repo_loading() {
+                    return;
+                }
+                ui.set_repo_loading(true);
+                ui.set_plugins_refreshing(true);
+            }
+            let ctrl = Arc::clone(&ctrl_c);
+            let cache = Arc::clone(&cache_c);
+            let sess = Arc::clone(&sess_c);
+            let weak = weak.clone();
+            h.spawn(async move {
+                let msg = match ctrl.refresh_plugins().await {
+                    Ok(0) => Some("Extensions refreshed".to_string()),
+                    Ok(1) => Some("1 plugin updated".to_string()),
+                    Ok(n) => Some(format!("{n} plugins updated")),
+                    Err(err) => error_toast("Could not refresh everything", &err),
+                };
+                let state = ctrl.state().await;
+                let link_idx = {
+                    let mut s = sess.lock().unwrap();
+                    s.last_state = state.clone();
+                    s.active_link_index
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_repo_loading(false);
+                        ui.set_plugins_refreshing(false);
+                        sync_state_to_ui(&ui, &state, &cache, false, link_idx);
+                        if let Some(msg) = msg {
+                            set_timed_toast(&ui, msg.into());
+                        }
+                    }
+                });
             });
         });
     }
@@ -1821,17 +1901,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ctrl_c = Arc::clone(&ctrl);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
+        let ctx = ctx.clone();
         ui.on_player_stop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_sources_loading(false);
-                ui.window().set_fullscreen(false);
+                set_fullscreen(&ui, false);
+                ext::player_closed(&ctx, &ui);
             }
-            let (detail_url, ep_data, pos, dur) = {
+            let (playing, pos, dur) = {
                 let mut s = sess_c.lock().unwrap();
                 s.cancel_play();
                 (
-                    s.last_state.detail.as_ref().map(|d| d.url.clone()),
-                    s.active_episode_data.clone(),
+                    ext::now_playing(&s.last_state, &s.active_episode_data),
                     s.last_state.playback.position_ms,
                     s.last_state.playback.duration_ms,
                 )
@@ -1840,11 +1921,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sess = Arc::clone(&sess_c);
             let weak = weak.clone();
             h.spawn(async move {
-                if let (Some(media_url), true) = (detail_url, dur > 0) {
+                if let (Some((media_url, episode_data)), true) = (playing, dur > 0) {
                     let _ = ctrl
                         .dispatch(AppEvent::SaveResume {
                             media_url,
-                            episode_data: ep_data,
+                            episode_data,
                             position_ms: pos,
                             duration_ms: dur,
                         })
@@ -1953,21 +2034,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_select_library_filter(move |idx| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_library_filter(idx);
-                let (last_state, link_idx) = {
-                    let s = sess_c.lock().unwrap();
-                    (s.last_state.clone(), s.active_link_index)
-                };
-                sync_state_to_ui(&ui, &last_state, &cache_c, false, link_idx);
-            }
-        });
-    }
-    {
         let h = rt_handle.clone();
         let ctrl_c = Arc::clone(&ctrl);
         let http_c = image_http.clone();
@@ -1996,71 +2062,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let ctrl_c = Arc::clone(&ctrl);
-        let weak = ui.as_weak();
-        ui.on_export_backup(move || {
-            let path = app_data_dir().join("ruststream-backup.json");
-            let msg = match ctrl_c.storage().export_backup() {
-                Ok(json) => match std::fs::write(&path, json) {
-                    Ok(()) => format!("Backup Saved\n{}", path.display()),
-                    Err(e) => format!("Error backing up\n{e}"),
-                },
-                Err(e) => format!("Error backing up\n{e}"),
-            };
-            if let Some(ui) = weak.upgrade() {
-                set_timed_toast(&ui, msg.into());
-            }
-        });
-    }
-    {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_import_backup(move || {
-            let path = app_data_dir().join("ruststream-backup.json");
-            match std::fs::read_to_string(&path) {
-                Ok(json) => {
-                    if let Err(e) = ctrl_c.storage().import_backup(&json) {
-                        if let Some(ui) = weak.upgrade() {
-                            set_timed_toast(&ui, format!("Could not restore backup\n{e}").into());
-                        }
-                        return;
-                    }
-                    let settings = ctrl_c.storage().load_settings();
-                    if let Some(ui) = weak.upgrade() {
-                        apply_theme(&ui, &settings);
-                    }
-                    dispatch_async(
-                        &h,
-                        &ctrl_c,
-                        &http_c,
-                        &cache_c,
-                        weak.clone(),
-                        &sess_c,
-                        AppEvent::RefreshLibrary,
-                        false,
-                        Some("Backup Restored".into()),
-                    );
-                }
-                Err(_) => {
-                    if let Some(ui) = weak.upgrade() {
-                        set_timed_toast(&ui, "No backup found".into());
-                    }
-                }
-            }
-        });
-    }
-    {
         let h = rt_handle.clone();
         let http_c = image_http.clone();
         let cache_c = Arc::clone(&image_cache);
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
+        let ctx = ctx.clone();
         ui.on_update_episode_view(move || {
             let Some(ui) = weak.upgrade() else { return; };
+            ext::detail_opened(&ctx, &ui);
             let state = sess_c.lock().unwrap().last_state.clone();
             let Some(d) = &state.detail else { return; };
             sync_episode_view(&ui, &state, d, &cache_c);
@@ -2075,28 +2085,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let h = rt_handle.clone();
-        let ctrl_c = Arc::clone(&ctrl);
-        let http_c = image_http.clone();
-        let cache_c = Arc::clone(&image_cache);
-        let sess_c = Arc::clone(&session);
-        let weak = ui.as_weak();
-        ui.on_download_episode(move |provider, url, filename| {
-            dispatch_async(
-                &h,
-                &ctrl_c,
-                &http_c,
-                &cache_c,
-                weak.clone(),
-                &sess_c,
-                AppEvent::StartDownload {
-                    provider: provider.into(),
-                    url: url.into(),
-                    filename: filename.into(),
-                },
-                false,
-                Some("Download Done".into()),
-            );
+        let ctx = ctx.clone();
+        ui.on_download_episode(move |provider, data, title| {
+            ctx.download(provider.into(), data.into(), title.into(), None);
         });
     }
     {
@@ -2305,8 +2296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         ui.on_player_toggle_fullscreen(move || {
             if let Some(ui) = weak.upgrade() {
-                let fs = ui.window().is_fullscreen();
-                ui.window().set_fullscreen(!fs);
+                set_fullscreen(&ui, !ui.window().is_fullscreen());
             }
         });
     }
@@ -2532,10 +2522,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_player_skip_chapter(move || {
             let target = {
                 let s = sess_c.lock().unwrap();
-                active_skip_chapter(
-                    &s.last_state.playback.chapters,
-                    s.last_state.playback.position_ms,
-                )
+                let pb = &s.last_state.playback;
+                active_skip_chapter(&pb.chapters, pb.position_ms)
+                    .or_else(|| ext::online_segment(pb.position_ms, pb.duration_ms))
                 .map(|(_, end_ms)| end_ms)
             };
             if let Some(position_ms) = target {
@@ -2815,6 +2804,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sess_c = Arc::clone(&session);
         let weak = ui.as_weak();
         let ticks = Arc::clone(&tick_count);
+        let ctx = ctx.clone();
         sync_timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
             let (active, ep_data, switching) = {
                 let s = sess_c.lock().unwrap();
@@ -2834,14 +2824,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let weak = weak.clone();
             let was_eof = Arc::clone(&was_eof);
             let shown_error = Arc::clone(&shown_error);
+            let ctx = ctx.clone();
             h.spawn(async move {
                 if let Ok(state) = ctrl.dispatch(AppEvent::SyncPlayback).await {
                     if n % 10 == 0 && !switching && state.playback.is_playing && state.playback.position_ms > 0 {
-                        if let Some(media_url) = state.detail.as_ref().map(|d| d.url.clone()) {
+                        if let Some((media_url, episode_data)) = ext::now_playing(&state, &ep_data) {
                             let _ = ctrl
                                 .dispatch(AppEvent::SaveResume {
                                     media_url,
-                                    episode_data: ep_data,
+                                    episode_data,
                                     position_ms: state.playback.position_ms,
                                     duration_ms: state.playback.duration_ms,
                                 })
@@ -2852,6 +2843,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
                             sync_playback_to_ui(&ui, &state);
+                            if !switching {
+                                ext::tick(&ctx, &ui, &state, &ep_data);
+                            }
                             // Once per error: the player keeps reporting it until the next load.
                             let err = state.playback.last_error.clone();
                             let previous = std::mem::replace(&mut *shown_error.lock().unwrap(), err.clone());
@@ -2877,19 +2871,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    ui.run()?;
-    Ok(())
+    let res = ui.run();
+    ext::stop();
+    Ok(res?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        active_skip_chapter, build_track_items, change_setting, download_item, error_toast, format_ms, language_name, link_item, model_rc, same_items,
+        active_skip_chapter, build_track_items, change_setting, error_toast, format_ms, language_name, link_item, model_rc, same_items,
         seek_target,
     };
     use ruststream_core::error::RustStreamError;
     use ruststream_core::models::ExtractorLink;
     use ruststream_player::{MediaTrack, VideoChapter};
+
+    #[test]
+    fn only_one_instance_holds_the_lock() {
+        let dir = std::env::temp_dir().join(format!("ruststream_lock_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = super::lock_instance(&dir).unwrap();
+        assert!(first.is_some());
+        assert!(super::lock_instance(&dir).unwrap().is_none());
+        drop(first);
+        assert!(super::lock_instance(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn error_toasts_are_short_and_skip_user_cancels() {
@@ -2932,23 +2939,6 @@ mod tests {
             assert!(!change_setting(&mut s, key, value), "{key}");
         }
         assert_eq!(s, before);
-    }
-
-    #[test]
-    fn download_item_shows_file_name_and_progress() {
-        use ruststream_downloads::{DownloadJob, DownloadState};
-        let mut job = DownloadJob {
-            id: 1,
-            url: "https://example.com/v?token=1".into(),
-            dest_path: "downloads/Night Signal.mp4".into(),
-            total_bytes: Some(20_000_000),
-            downloaded_bytes: 5_000_000,
-            state: DownloadState::Downloading,
-        };
-        let item = download_item(&job);
-        assert_eq!((item.name.as_str(), item.status.as_str()), ("Night Signal.mp4", "5.0 of 20.0 MB · Downloading"));
-        job.state = DownloadState::Failed("HTTP 403".into());
-        assert_eq!(download_item(&job).status.as_str(), "5.0 of 20.0 MB · Failed: HTTP 403");
     }
 
     #[test]

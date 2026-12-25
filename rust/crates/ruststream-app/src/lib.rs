@@ -1,9 +1,13 @@
+pub mod cast;
+pub mod features;
 pub mod link_loader;
+pub mod torrent;
+pub mod trackers;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use link_loader::{is_supported_link, rank_links, LinkLoader};
 use ruststream_core::api::{MainApi, MainPageRequest, ProviderInfo};
@@ -12,18 +16,28 @@ use ruststream_core::models::{
     ExtractorLink, HomePageResponse, LoadResponse, SearchResponse, SubtitleFile,
 };
 use ruststream_core::registry::ApiHolder;
-use ruststream_downloads::{DownloadJob, DownloadManager};
+use ruststream_downloads::{DownloadJob, DownloadManager, DownloadSource};
 use ruststream_extractors::register_builtin_extractors;
 use ruststream_http::client::{HttpClient, HttpConfig};
 use ruststream_http::doh::DohProvider;
 use ruststream_player::{LoadOptions, MediaTrack, PlaybackState, PlayerBackend, PlayerCommand, ResizeMode};
 use ruststream_plugins::{
     cs3_android::{cs3_supported_on_platform, Cs3Bridge, Cs3Plugin},
-    safe_plugin_name, validate_media_url, verify_sha256, HostHttpPolicy, PluginEntry, PluginManager, WasmPlugin,
+    safe_plugin_name, sha256_hex, validate_media_url, verify_sha256, ChallengeSolver, Challenges, HostHttpPolicy,
+    PluginEntry, PluginManager, WasmPlugin,
 };
 use ruststream_storage::{Bookmark, PlayerResize, ResumePosition, Settings, Storage, WatchStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify, RwLock};
+
+/// What plays when it is not an episode of the open title: a download, a file or a typed address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectMedia {
+    pub title: String,
+    pub media_url: String,
+    pub episode_data: String,
+}
 
 /// Immutable MVI UI state snapshot rendered by Desktop and Android clients.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -42,6 +56,18 @@ pub struct AppState {
     /// Watched episodes of the open `detail`, newest first.
     #[serde(default)]
     pub episode_progress: Vec<ResumePosition>,
+    #[serde(default)]
+    pub direct: Option<DirectMedia>,
+    #[serde(default)]
+    pub favorites: Vec<SearchResponse>,
+    #[serde(default)]
+    pub subscriptions: Vec<SearchResponse>,
+    /// Name and poster of the watched titles in `history`, by URL.
+    #[serde(default)]
+    pub titles: HashMap<String, SearchResponse>,
+    /// Newest first.
+    #[serde(default)]
+    pub search_history: Vec<String>,
     pub downloads: Vec<DownloadJob>,
     pub repos: Vec<String>,
     pub available_plugins: Vec<PluginEntry>,
@@ -148,8 +174,12 @@ pub struct AppController {
     downloads: DownloadManager,
     plugins_dir: PathBuf,
     install_confirmer: Arc<dyn InstallConfirmer>,
+    challenges: Arc<Challenges>,
     cs3_bridge: Option<Arc<dyn Cs3Bridge>>,
     link_loader: Arc<LinkLoader>,
+    torrents: Arc<torrent::Torrents>,
+    /// Source picked by the user for the next episode to load.
+    chosen_link: tokio::sync::Mutex<Option<String>>,
     skip_notify: Arc<Notify>,
     state: Arc<RwLock<AppState>>,
     state_tx: watch::Sender<AppState>,
@@ -176,19 +206,33 @@ impl AppController {
             "google" => DohProvider::Google,
             "quad9" => DohProvider::Quad9,
             "adguard" => DohProvider::AdGuard,
+            "dns.sb" => DohProvider::DnsSb,
+            "canadian shield" => DohProvider::CanadianShield,
             _ => DohProvider::None,
         };
         let http = HttpClient::new(HttpConfig {
             doh_provider,
+            github_proxy: settings.github_proxy,
             ..HttpConfig::default()
         })?;
         let holder = ApiHolder::new();
         register_builtin_extractors(&holder, http.clone()).await;
-        let downloads = DownloadManager::new()?;
+        let downloads = DownloadManager::with_store(Some(
+            plugins_dir.parent().unwrap_or(&plugins_dir).join(format!(
+                "{}-downloads.json",
+                plugins_dir.file_name().unwrap_or_default().to_string_lossy()
+            )),
+        ))?;
+        let torrents = Arc::new(torrent::Torrents::new(plugins_dir.with_extension("torrents")));
+        downloads.set_opener(torrents.clone());
+        downloads.set_limits(usize::from(settings.parallel_downloads), 3).await;
 
-        let mgr = PluginManager::new(&plugins_dir)?;
+        let challenges = Arc::new(Challenges::default());
+        let mgr = PluginManager::new(&plugins_dir)?.with_challenges(Arc::clone(&challenges));
         let installed_plugins = mgr.list_installed()?;
-        for plugin in mgr.load_all(&holder)? {
+        let mut plugins = mgr.load_all(&holder)?;
+        plugins.extend(mgr.load_clones(&holder, &settings.site_clones)?);
+        for plugin in plugins {
             holder.register_provider(plugin).await;
         }
 
@@ -199,20 +243,19 @@ impl AppController {
             .map(|p| p.info())
             .collect();
         let active_provider = providers.first().map(|p| p.name.clone());
-        let bookmarks = storage.list_bookmarks(None)?;
-        let history = storage.list_history(50)?;
         let repos = load_repos(&storage)?;
 
-        let initial_state = AppState {
+
+        let mut initial_state = AppState {
             providers,
             active_provider,
-            bookmarks,
-            history,
             repos,
             installed_plugins,
             settings,
+            downloads: downloads.list().await,
             ..Default::default()
         };
+        features::load_profile_data(&storage, &mut initial_state)?;
         let (state_tx, _) = watch::channel(initial_state.clone());
 
         Ok(Self {
@@ -223,8 +266,11 @@ impl AppController {
             downloads,
             plugins_dir,
             install_confirmer: Arc::new(DenyAllConfirmer),
+            challenges,
             cs3_bridge: None,
             link_loader: Arc::new(LinkLoader::default()),
+            torrents,
+            chosen_link: Default::default(),
             skip_notify: Arc::new(Notify::new()),
             state: Arc::new(RwLock::new(initial_state)),
             state_tx,
@@ -248,6 +294,16 @@ impl AppController {
     pub fn with_install_confirmer(mut self, confirmer: Arc<dyn InstallConfirmer>) -> Self {
         self.install_confirmer = confirmer;
         self
+    }
+
+    pub fn with_challenge_solver(self, solver: Arc<dyn ChallengeSolver>) -> Self {
+        self.challenges.set_solver(solver);
+        self
+    }
+
+    /// For loading plugins: they share the sessions of solved Cloudflare challenges.
+    pub(crate) fn plugin_manager(&self) -> Result<PluginManager, RustStreamError> {
+        Ok(PluginManager::new(&self.plugins_dir)?.with_challenges(Arc::clone(&self.challenges)))
     }
 
     pub fn with_cs3_bridge(mut self, bridge: Arc<dyn Cs3Bridge>) -> Self {
@@ -277,6 +333,59 @@ impl AppController {
             st.active_provider = providers.first().map(|p| p.name.clone());
         }
         st.providers = providers;
+    }
+
+    /// Fetch every saved repository again, restart the installed providers, and install the listed
+    /// version of each plugin whose file differs from it (asking first, like any install).
+    /// Returns the number of updated plugins. One failure does not stop the rest; the last is returned.
+    pub async fn refresh_plugins(&self) -> Result<usize, RustStreamError> {
+        let mut last_err = None;
+        for url in self.state().await.repos {
+            let fetch = self.dispatch(AppEvent::AddRepo { url: url.clone() });
+            match tokio::time::timeout(Duration::from_secs(25), fetch).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => last_err = Some(RustStreamError::Network(format!("{url} timed out"))),
+            }
+        }
+
+        let mgr = self.plugin_manager()?;
+        for provider in mgr.load_all(&self.holder)? {
+            self.register_provider(provider).await;
+        }
+        self.reload_clones(None).await?;
+
+        let mut updated = 0;
+        let available = self.state().await.available_plugins;
+        for name in mgr.list_installed()? {
+            let Ok(bytes) = std::fs::read(self.plugins_dir.join(format!("{name}.wasm"))) else {
+                continue;
+            };
+            let installed = sha256_hex(&bytes);
+            let listed: Vec<(&PluginEntry, &str)> = available
+                .iter()
+                .filter(|p| safe_plugin_name(&p.internal_name) == name && p.url.to_ascii_lowercase().ends_with(".wasm"))
+                .filter_map(|p| Some((p, p.sha256.as_deref()?.trim())))
+                .collect();
+            if listed.iter().any(|(_, sha)| sha.eq_ignore_ascii_case(&installed)) {
+                continue;
+            }
+            let Some((entry, sha)) = listed.into_iter().max_by_key(|(p, _)| p.version) else {
+                continue;
+            };
+            let install = AppEvent::InstallPlugin {
+                internal_name: entry.internal_name.clone(),
+                url: entry.url.clone(),
+                sha256: Some(sha.to_string()),
+            };
+            match self.dispatch(install).await {
+                Ok(_) => updated += 1,
+                Err(e) if e.to_string().ends_with("cancelled by user") => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        self.emit_state(&self.state().await);
+        last_err.map_or(Ok(updated), Err)
     }
 
     pub async fn state(&self) -> AppState {
@@ -319,21 +428,42 @@ impl AppController {
                     fill_api_name(&mut row.list, &provider);
                 }
                 let mut st = self.state.write().await;
+                let same = st.active_provider.as_ref() == Some(&provider);
+                match &mut st.home {
+                    // Later pages continue the rows that are already shown.
+                    Some(shown) if page > 1 && same => {
+                        for row in home.items {
+                            match shown.items.iter_mut().find(|r| r.name == row.name) {
+                                Some(old) => {
+                                    let new = row.list.into_iter().filter(|c| !old.list.iter().any(|o| o.url == c.url));
+                                    let new: Vec<_> = new.collect();
+                                    old.list.extend(new);
+                                }
+                                None => shown.items.push(row),
+                            }
+                        }
+                        shown.has_next = home.has_next;
+                    }
+                    _ => st.home = Some(home),
+                }
                 st.active_provider = Some(provider);
-                st.home = Some(home);
                 st.error = None;
             }
             AppEvent::Search { query, page } => {
-                let providers = self.holder.all_providers().await;
-                let mut results = Vec::new();
-                for api in providers {
-                    if let Ok(mut hits) = api.search(&query, page).await {
-                        fill_api_name(&mut hits, &api.info().name);
-                        results.append(&mut hits);
-                    }
+                let mut results = self.search_all(&query, page).await;
+                let save = self.state.read().await.settings.save_search_history;
+                if save && page == 1 && !query.trim().is_empty() {
+                    self.remember_search(&query)?;
                 }
                 let mut st = self.state.write().await;
+                if page > 1 {
+                    let mut shown = std::mem::take(&mut st.search_results);
+                    results.retain(|r| !shown.iter().any(|s| s.url == r.url && s.api_name == r.api_name));
+                    shown.append(&mut results);
+                    results = shown;
+                }
                 st.search_results = results;
+                features::load_profile_data(&self.storage, &mut st)?;
                 st.error = None;
             }
             AppEvent::LoadDetail { provider, url } => {
@@ -410,35 +540,19 @@ impl AppController {
                     )
                 };
 
-                let _ = self.player.send(PlayerCommand::SetHwdec(settings.hwdec)).await;
+                self.apply_settings(&settings).await;
                 let mut errored_set: HashSet<String> = HashSet::new();
-                collected_links = rank_links(collected_links, &errored_set, 0);
+                collected_links = rank_links(collected_links, &errored_set, settings.preferred_quality, &settings.source_priority);
+                if let Some(url) = self.chosen_link.lock().await.take() {
+                    collected_links.sort_by_key(|l| l.url != url);
+                }
                 let mut last_err = None;
                 let mut loaded = false;
-                for link in &collected_links {
+                for link in &mut collected_links {
                     ensure_current()?;
-                    if !is_supported_link(link) {
-                        last_err = Some(RustStreamError::Unsupported("unsupported stream format".into()));
-                        errored_set.insert(link.url.clone());
-                        continue;
-                    }
-                    if let Err(e) = validate_media_url(&link.url, allow_lan).await {
-                        last_err = Some(e);
-                        errored_set.insert(link.url.clone());
-                        continue;
-                    }
-                    match self
-                        .player
-                        .load_with_options(
-                            link,
-                            &collected_subs,
-                            LoadOptions {
-                                start_ms: saved_pos,
-                            },
-                        )
-                        .await
-                    {
-                        Ok(()) => {
+                    match self.open_link(link, &collected_subs, saved_pos, allow_lan).await {
+                        Ok(url) => {
+                            link.url = url;
                             loaded = true;
                             break;
                         }
@@ -462,20 +576,11 @@ impl AppController {
                         "no working links: {detail}"
                     )));
                 }
-                if (settings.playback_speed - 1.0).abs() > 0.01 {
-                    let _ = self.player.send(PlayerCommand::SetSpeed(settings.playback_speed)).await;
-                }
-                let resize = match settings.resize_mode {
-                    PlayerResize::Fit => ResizeMode::Fit,
-                    PlayerResize::Fill => ResizeMode::Fill,
-                    PlayerResize::Zoom => ResizeMode::Zoom,
-                };
-                let _ = self.player.send(PlayerCommand::SetResize(resize)).await;
-                let _ = self.player.send(PlayerCommand::SetSubtitleFontSize(settings.sub_font_size)).await;
-                let _ = self.player.send(PlayerCommand::SetSubtitleDelayMs(0)).await;
+                self.apply_playback_settings(&settings).await;
                 let playback = self.player.state().await;
                 let mut st = self.state.write().await;
                 st.sub_delay_ms = 0;
+                st.direct = None;
                 st.links = collected_links;
                 st.subtitles = collected_subs;
                 st.errored_links = errored_set.into_iter().collect();
@@ -494,6 +599,7 @@ impl AppController {
             AppEvent::StopPlayback => {
                 self.link_loader.cancel().await;
                 self.player.send(PlayerCommand::Stop).await?;
+                self.torrents.stop().await;
                 let mut st = self.state.write().await;
                 st.loading = false;
                 st.playback = self.player.state().await;
@@ -554,10 +660,10 @@ impl AppController {
                         .ok_or_else(|| RustStreamError::NotFound("link index out of range".into()))?;
                     (l, st.subtitles.clone(), st.playback.position_ms, st.playback.tracks.clone())
                 };
-                validate_media_url(&link.url, self.playing_allows_lan().await).await?;
-                self.player
-                    .load_with_options(&link, &subs, LoadOptions { start_ms: pos_ms })
-                    .await?;
+                let url = self.open_link(&link, &subs, pos_ms, self.playing_allows_lan().await).await?;
+                if let Some(l) = self.state.write().await.links.get_mut(index) {
+                    l.url = url;
+                }
                 // Track ids belong to one source, so look the subtitle up again in the new one.
                 let new_id = match subtitle_id {
                     Some(id) => matching_subtitle(&old_tracks, id, &self.player.state().await.tracks),
@@ -572,7 +678,7 @@ impl AppController {
                 self.skip_notify.notify_waiters();
             }
             AppEvent::FailoverNext => {
-                let (links, subs, mut errored, pos_ms) = {
+                let (links, subs, mut errored, pos_ms, settings) = {
                     let st = self.state.read().await;
                     let mut err_set: HashSet<String> = st.errored_links.iter().cloned().collect();
                     if let Some(ref cur) = st.playback.active_url {
@@ -583,27 +689,21 @@ impl AppController {
                         st.subtitles.clone(),
                         err_set,
                         st.playback.position_ms,
+                        st.settings.clone(),
                     )
                 };
                 let allow_lan = self.playing_allows_lan().await;
-                let ranked = rank_links(links, &errored, 0);
+                let ranked = rank_links(links, &errored, settings.preferred_quality, &settings.source_priority);
                 let mut loaded = false;
                 let mut last_err = None;
                 for link in &ranked {
-                    if errored.contains(&link.url) || !is_supported_link(link) {
+                    if errored.contains(&link.url) {
                         continue;
                     }
-                    if let Err(e) = validate_media_url(&link.url, allow_lan).await {
-                        errored.insert(link.url.clone());
-                        last_err = Some(e);
-                        continue;
-                    }
-                    match self
-                        .player
-                        .load_with_options(link, &subs, LoadOptions { start_ms: pos_ms })
-                        .await
-                    {
-                        Ok(()) => {
+                    match self.open_link(link, &subs, pos_ms, allow_lan).await {
+                        Ok(url) => {
+                            let mut st = self.state.write().await;
+                            st.links.iter_mut().filter(|l| l.url == link.url).for_each(|l| l.url = url.clone());
                             loaded = true;
                             break;
                         }
@@ -650,6 +750,14 @@ impl AppController {
                 position_ms,
                 duration_ms,
             } => {
+                let done = |position: u64, duration: u64| duration > 0 && position >= duration / 100 * 90;
+                let before = self.storage.get_resume(&media_url, &episode_data)?;
+                let finished = done(position_ms, duration_ms)
+                    && !before.is_some_and(|r| done(r.position_ms, r.duration_ms));
+                let detail = self.state.read().await.detail.clone().filter(|d| d.url == media_url);
+                if let Some(d) = &detail {
+                    self.remember_title(d)?;
+                }
                 self.storage.set_resume(
                     &media_url,
                     &episode_data,
@@ -657,11 +765,10 @@ impl AppController {
                     duration_ms,
                     unix_now(),
                 )?;
-                let mut st = self.state.write().await;
-                st.history = self.storage.list_history(50)?;
-                if st.detail.as_ref().is_some_and(|d| d.url == media_url) {
-                    st.episode_progress = self.storage.list_episode_progress(&media_url)?;
+                if finished {
+                    self.report_watched(&media_url, &episode_data).await;
                 }
+                features::load_profile_data(&self.storage, &mut *self.state.write().await)?;
             }
             AppEvent::ToggleBookmark { status } => {
                 let detail = self
@@ -720,6 +827,10 @@ impl AppController {
                 self.storage.set_setting("repos", &repos_json)?;
                 let mut st = self.state.write().await;
                 st.repos = repos;
+                // Plugins the repo no longer lists go away, unless part of the listing failed to load.
+                if last_err.is_none() {
+                    st.available_plugins.retain(|p| p.repo != url);
+                }
                 for mut entry in entries {
                     entry.repo = url.clone();
                     if let Some(existing) = st
@@ -801,11 +912,18 @@ impl AppController {
                     // Load it before writing, so a broken update never replaces a working plugin.
                     verify_sha256(&bytes, &expected_sha256)?;
                     let policy = HostHttpPolicy::from_permissions(&entry.permissions);
-                    let plugin = WasmPlugin::from_bytes_with_policy(&bytes, self.http.clone(), policy)?
+                    let plugin = WasmPlugin::from_bytes_with_solver(
+                        &bytes,
+                        self.http.clone(),
+                        policy,
+                        Arc::clone(&self.challenges),
+                    )?
                         .with_holder(Arc::new(self.holder.clone()));
                     mgr.install_bytes(&internal_name, &bytes)?;
                     mgr.save_permissions(&internal_name, &entry.permissions)?;
+                    let name = plugin.info().name;
                     self.register_provider(Arc::new(plugin)).await;
+                    self.reload_clones(Some(&name)).await?;
                 }
                 self.state.write().await.installed_plugins = mgr.list_installed()?;
             }
@@ -833,6 +951,12 @@ impl AppController {
                         }
                     }
                 }
+                for clone in self.state.read().await.settings.site_clones.clone() {
+                    // Without its original a clone cannot start again.
+                    if self.holder.get_provider(&clone.provider).await.is_none() || clone.provider == internal_name {
+                        self.holder.unregister_provider(&clone.name).await;
+                    }
+                }
                 self.holder.unregister_provider(&internal_name).await;
                 let providers: Vec<ProviderInfo> = self
                     .holder
@@ -854,24 +978,18 @@ impl AppController {
                 }
             }
             AppEvent::RefreshLibrary => {
-                let bookmarks = self.storage.list_bookmarks(None)?;
-                let history = self.storage.list_history(50)?;
                 let downloads = self.downloads.list().await;
                 let settings = self.storage.load_settings();
                 let repos = load_repos(&self.storage)?;
                 let mut st = self.state.write().await;
                 st.settings = settings;
                 st.repos = repos;
-                st.bookmarks = bookmarks;
-                st.history = history;
-                if let Some(d) = &st.detail {
-                    st.episode_progress = self.storage.list_episode_progress(&d.url)?;
-                }
+                features::load_profile_data(&self.storage, &mut st)?;
                 st.downloads = downloads;
             }
             AppEvent::UpdateSettings { settings } => {
                 self.storage.save_settings(&settings)?;
-                let _ = self.player.send(PlayerCommand::SetHwdec(settings.hwdec)).await;
+                self.apply_settings(&settings).await;
                 self.state.write().await.settings = settings;
             }
             AppEvent::StartDownload {
@@ -879,67 +997,68 @@ impl AppController {
                 url,
                 filename,
             } => {
-                let (selected_link, allow_lan) = if !provider.is_empty() {
-                    let api = self.get_provider(&provider).await?;
-                    let allow_lan = api.allow_lan();
-                    let (links, _subs, _) =
-                        LinkLoader::collect_stream(api, self.holder.clone(), url.clone()).await;
-                    let ranked = rank_links(links, &HashSet::new(), 0);
-                    let link = ranked
-                        .into_iter()
-                        .find(|l| {
-                            let lt = l.effective_link_type();
-                            lt != ruststream_core::models::LinkType::Hls
-                                && lt != ruststream_core::models::LinkType::Dash
-                                && !l.url.to_ascii_lowercase().contains(".m3u8")
-                                && !l.url.to_ascii_lowercase().contains(".mpd")
-                        })
-                        .ok_or_else(|| {
-                            RustStreamError::Unsupported(
-                                "HLS/DASH downloads are not supported yet; pick a direct video link".into(),
-                            )
-                        })?;
-                    (link, allow_lan)
+                let (link, allow_lan) = if provider.is_empty() {
+                    (features::direct_link(&url), false)
                 } else {
-                    let lower = url.to_ascii_lowercase();
-                    if lower.contains(".m3u8") || lower.contains(".mpd") {
-                        return Err(RustStreamError::Unsupported(
-                            "HLS/DASH downloads are not supported yet; pick a direct video link".into(),
-                        ));
-                    }
-                    (ExtractorLink::new("", "Direct", &url, false), false)
+                    let allow_lan = self.get_provider(&provider).await?.allow_lan();
+                    let found = self.find_links(&provider, &url).await?;
+                    let link = found.links.into_iter().find(is_supported_link).ok_or_else(|| {
+                        RustStreamError::Unsupported("no source of this video can be downloaded".into())
+                    })?;
+                    (link, allow_lan)
                 };
-                validate_media_url(&selected_link.url, allow_lan).await?;
-                let mut dl_headers = selected_link.headers.clone();
-                if !selected_link.referer.is_empty() {
-                    dl_headers
-                        .entry("Referer".into())
-                        .or_insert_with(|| selected_link.referer.clone());
-                }
-                let base_dir = self
-                    .state
-                    .read()
-                    .await
-                    .settings
-                    .download_dir
-                    .clone()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.plugins_dir.parent().unwrap_or(&self.plugins_dir).join("downloads"));
-                let safe_name: String = filename
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-                    .collect();
-                let dest = base_dir.join(if safe_name.is_empty() { "video.mp4".to_string() } else { safe_name });
-                self.downloads
-                    .download_with_headers(&selected_link.url, dest, &dl_headers)
-                    .await?;
-                let downloads = self.downloads.list().await;
-                self.state.write().await.downloads = downloads;
+                validate_media_url(&link.url, allow_lan).await?;
+                let source = DownloadSource { provider, title: filename.clone(), ..Default::default() };
+                self.enqueue(link, &filename, Vec::new(), source).await?;
             }
         }
         let snapshot = self.state().await;
         self.emit_state(&snapshot);
         Ok(snapshot)
+    }
+
+    /// Check a provider's link and open it. Returns the address that plays, which differs for a torrent.
+    async fn open_link(
+        &self,
+        link: &ExtractorLink,
+        subs: &[SubtitleFile],
+        start_ms: u64,
+        allow_lan: bool,
+    ) -> Result<String, RustStreamError> {
+        let mut link = link.clone();
+        if !self.torrents.serves(&link.url).await {
+            // A magnet link has no host to check.
+            if !link.url.trim().to_ascii_lowercase().starts_with("magnet:") {
+                validate_media_url(&link.url, allow_lan).await?;
+            }
+            if torrent::is_torrent(&link.url) {
+                if !self.state.read().await.settings.torrents_enabled {
+                    return Err(RustStreamError::Unsupported("torrents are turned off in Settings".into()));
+                }
+                link.url = self.torrents.stream(&link.url).await?;
+                link.link_type = Some(ruststream_core::models::LinkType::Video);
+            }
+        }
+        if !is_supported_link(&link) {
+            return Err(RustStreamError::Unsupported("unsupported stream format".into()));
+        }
+        self.player.load_with_options(&link, subs, LoadOptions { start_ms }).await?;
+        Ok(link.url)
+    }
+
+    /// Settings that belong to an open file, so they are sent after loading it.
+    pub(crate) async fn apply_playback_settings(&self, settings: &Settings) {
+        if (settings.playback_speed - 1.0).abs() > 0.01 {
+            let _ = self.player.send(PlayerCommand::SetSpeed(settings.playback_speed)).await;
+        }
+        let resize = match settings.resize_mode {
+            PlayerResize::Fit => ResizeMode::Fit,
+            PlayerResize::Fill => ResizeMode::Fill,
+            PlayerResize::Zoom => ResizeMode::Zoom,
+        };
+        let _ = self.player.send(PlayerCommand::SetResize(resize)).await;
+        let _ = self.player.send(PlayerCommand::SetSubtitleFontSize(settings.sub_font_size)).await;
+        let _ = self.player.send(PlayerCommand::SetSubtitleDelayMs(0)).await;
     }
 
     /// Whether the provider of the open title may use private/LAN addresses.
@@ -1312,6 +1431,19 @@ mod tests {
         assert_eq!(app.state().await.installed_plugins, vec!["Removable"]);
         assert_eq!(app.state().await.providers.len(), 1);
 
+        let copy = |name: &str, url: &str| ruststream_core::models::SiteClone {
+            name: name.into(),
+            provider: "Removable".into(),
+            url: url.into(),
+        };
+        assert!(app.add_site_clone(copy("Removable", "https://b.test")).await.is_err(), "name in use");
+        assert!(app.add_site_clone(copy("B", "http://b.test")).await.is_err(), "not https");
+        app.add_site_clone(copy("B", "https://b.test/x")).await.unwrap();
+        app.add_site_clone(copy("C", "https://c.test")).await.unwrap();
+        let s = app.remove_site_clone("C").await.unwrap();
+        assert_eq!((s.providers.len(), s.settings.site_clones.len()), (2, 1));
+        assert!(s.providers.iter().any(|p| p.name == "B" && p.main_url == "https://b.test"));
+
         let s = app
             .dispatch(AppEvent::UninstallPlugin {
                 internal_name: "Removable".into(),
@@ -1322,6 +1454,85 @@ mod tests {
         assert!(s.providers.is_empty());
         assert!(s.active_provider.is_none());
         assert!(!dir.join("Removable.wasm").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_updates_changed_plugins_and_drops_delisted_ones() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let wasm = |provider: &str| {
+            let info = format!(r#"{{"name":"{provider}","mainUrl":"https://up.test","lang":"en","supportedTypes":["Movie"],"hasMainPage":false}}"#);
+            wat::parse_str(format!(
+                r#"(module (memory (export "memory") 1) (data (i32.const 1024) "{data}")
+                    (func (export "alloc") (param i32) (result i32) (i32.const 2048))
+                    (func (export "rs_abi_version") (result i32) (i32.const 1))
+                    (func (export "rs_info") (result i64) (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len}))))"#,
+                data = info.replace('"', "\\\""),
+                len = info.len(),
+            ))
+            .unwrap()
+        };
+        let (old, new) = (wasm("Old"), wasm("New"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entry = |name: &str, sha: String| {
+            format!(r#"{{"name":"{name}","internalName":"{name}","version":2,"url":"http://{addr}/up.wasm","sha256":"{sha}"}}"#)
+        };
+        let list = Arc::new(std::sync::Mutex::new(format!(
+            "[{},{}]",
+            entry("up", sha256_hex(&old)),
+            entry("gone", "0".repeat(64))
+        )));
+        let (list_srv, new_srv) = (Arc::clone(&list), new.clone());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = match req.split_whitespace().nth(1).unwrap_or("/") {
+                    "/repo.json" => format!(
+                        r#"{{"name":"R","manifestVersion":1,"pluginLists":["http://{addr}/list.json"]}}"#
+                    )
+                    .into_bytes(),
+                    "/list.json" => list_srv.lock().unwrap().clone().into_bytes(),
+                    _ => new_srv.clone(),
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("ruststream_refresh_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("up.wasm"), &old).unwrap();
+        let http = HttpClient::new(HttpConfig { use_system_proxy: false, ..Default::default() }).unwrap();
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let app = AppController::new_with_plugins_dir(storage, Arc::new(InMemoryPlayer::default()), &dir)
+            .await
+            .unwrap()
+            .with_http(http);
+        app.dispatch(AppEvent::AddRepo { url: format!("http://{addr}/repo.json") }).await.unwrap();
+
+        // Up to date: nothing to install.
+        assert_eq!(app.refresh_plugins().await.unwrap(), 0);
+        assert_eq!(app.state().await.available_plugins.len(), 2);
+
+        *list.lock().unwrap() = format!("[{}]", entry("up", sha256_hex(&new)));
+        // Declined by the user (the default confirmer): the old plugin stays, without an error.
+        assert_eq!(app.refresh_plugins().await.unwrap(), 0);
+        assert_eq!(std::fs::read(dir.join("up.wasm")).unwrap(), old);
+
+        let app = app.with_install_confirmer(Arc::new(AllowAllConfirmer));
+        assert_eq!(app.refresh_plugins().await.unwrap(), 1);
+        assert_eq!(std::fs::read(dir.join("up.wasm")).unwrap(), new);
+        let s = app.state().await;
+        assert!(s.providers.iter().any(|p| p.name == "New"));
+        assert_eq!(s.available_plugins.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1547,20 +1758,74 @@ mod tests {
         assert!(cached.is_some());
     }
 
-    #[tokio::test]
-    async fn download_rejects_hls_and_sends_headers_for_direct_video() {
+    async fn app() -> (AppController, PathBuf) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rs_app_{}_{n}", std::process::id()));
         let storage = Arc::new(Storage::open_in_memory().unwrap());
-        let player = Arc::new(InMemoryPlayer::default());
-        let app = AppController::new_with_deps(storage, player).await.unwrap();
-        let err = app
-            .dispatch(AppEvent::StartDownload {
-                provider: String::new(),
-                url: "https://1.1.1.1/stream.m3u8".into(),
-                filename: "video.mp4".into(),
-            })
+        let app = AppController::new_with_plugins_dir(storage, Arc::new(InMemoryPlayer::default()), dir.join("plugins"))
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("HLS/DASH"));
+            .unwrap();
+        app.register_provider(Arc::new(TestProvider)).await;
+        (app, dir)
+    }
+
+    #[tokio::test]
+    async fn hls_downloads_are_queued_and_dash_is_refused() {
+        let (app, dir) = app().await;
+        let start = |url: &str| AppEvent::StartDownload {
+            provider: String::new(),
+            url: url.into(),
+            filename: "../video.mp4".into(),
+        };
+        let st = app.dispatch(start("https://1.1.1.1/stream.m3u8")).await.unwrap();
+        assert!(st.downloads[0].hls);
+        assert!(st.downloads[0].dest_path.starts_with(dir.join("downloads")));
+        assert!(app.remove_download(st.downloads[0].id).await.unwrap().downloads.is_empty());
+        assert!(app.dispatch(start("https://1.1.1.1/stream.mpd")).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn lists_and_watched_marks_follow_the_profile() {
+        let (app, dir) = app().await;
+        app.dispatch(AppEvent::LoadDetail { provider: "TestProv".into(), url: "https://t/1".into() }).await.unwrap();
+        let url = app.state().await.detail.unwrap().url;
+        assert!(app.toggle_favorite().await.unwrap());
+        assert!(app.toggle_subscription().await.unwrap());
+        let st = app.mark_watched(&["e1".into()], true).await.unwrap();
+        assert_eq!((st.favorites.len(), st.subscriptions.len(), st.episode_progress.len()), (1, 1, 1));
+        assert!(st.titles.contains_key(&url));
+
+        app.set_pin("1234").await.unwrap();
+        let st = app.switch_profile("Kids", "").await.unwrap();
+        assert!(st.favorites.is_empty() && st.history.is_empty() && st.titles.is_empty());
+        assert!(app.switch_profile("Default", "9999").await.is_err());
+        assert_eq!(app.switch_profile("Default", "1234").await.unwrap().favorites.len(), 1);
+
+        assert!(app.mark_watched(&["e1".into()], false).await.unwrap().episode_progress.is_empty());
+        assert!(!app.toggle_favorite().await.unwrap());
+
+        app.add_profile("Ann").await.unwrap();
+        assert!(app.add_profile("ann").await.is_err());
+        app.switch_profile("Ann", "").await.unwrap();
+        app.rename_profile("Bea").await.unwrap();
+        let st = app.delete_profile().await.unwrap();
+        assert_eq!(st.settings.active_profile, "Default");
+        assert!(!st.settings.profiles.iter().any(|p| p.name == "Bea"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn backups_run_only_when_due() {
+        let (app, dir) = app().await;
+        assert!(app.backup_if_due().await.unwrap().is_none());
+        let to = dir.join("backups").to_string_lossy().into_owned();
+        app.change_settings(|s| (s.backup_every_hours, s.backup_dir) = (24, Some(to))).await.unwrap();
+        let file = app.backup_if_due().await.unwrap().unwrap();
+        assert!(std::fs::read_to_string(file).unwrap().starts_with('{'));
+        assert!(app.backup_if_due().await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Counts loads and records the start position; `load_links` blocks until released.

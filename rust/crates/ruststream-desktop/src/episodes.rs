@@ -43,6 +43,7 @@ pub fn view(
     season: &str,
     range: &str,
     sort: &str,
+    shown: impl Fn(&Episode) -> bool,
 ) -> EpisodeView {
     let eps = &detail.episodes;
     let num = |i: usize| number(&eps[i], i);
@@ -52,7 +53,7 @@ pub fn view(
         .find(|h| h.media_url == detail.url)
         .and_then(|h| eps.iter().position(|e| e.data == h.episode_data));
 
-    let mut seasons: Vec<u32> = (0..eps.len()).map(season_of).collect();
+    let mut seasons: Vec<u32> = (0..eps.len()).filter(|&i| shown(&eps[i])).map(season_of).collect();
     seasons.sort_unstable();
     seasons.dedup();
     let Some(&first) = seasons.first() else {
@@ -62,10 +63,10 @@ pub fn view(
         .iter()
         .copied()
         .find(|&s| season_label(s) == season)
-        .or(watched.map(season_of))
+        .or(watched.map(season_of).filter(|s| seasons.contains(s)))
         .unwrap_or(first);
 
-    let mut rows: Vec<usize> = (0..eps.len()).filter(|&i| season_of(i) == current).collect();
+    let mut rows: Vec<usize> = (0..eps.len()).filter(|&i| season_of(i) == current && shown(&eps[i])).collect();
     rows.sort_by_key(|&i| num(i));
     let count = format!("{} {}", rows.len(), if rows.len() == 1 { "Episode" } else { "Episodes" });
 
@@ -227,28 +228,28 @@ mod tests {
         let mut eps: Vec<Episode> = (1..=45).rev().map(|n| ep(2, n)).collect();
         eps.push(ep(1, 1));
         let d = show(eps);
-        let v = view(&d, &[], "", "", "");
+        let v = view(&d, &[], "", "", "", |_| true);
         assert_eq!((v.season.as_str(), v.count.as_str()), ("Season 1", "1 Episode"));
         assert_eq!(v.seasons, ["Season 1", "Season 2"]);
         assert!(v.ranges.is_empty() && v.sorts.is_empty());
 
-        let v = view(&d, &[resume("s2e23", 500)], "", "", "");
+        let v = view(&d, &[resume("s2e23", 500)], "", "", "", |_| true);
         assert_eq!((v.season.as_str(), v.range.as_str()), ("Season 2", "21-40"));
         assert_eq!(v.ranges, ["1-20", "21-40", "41-45"]);
         assert_eq!(d.episodes[v.rows[0]].episode, Some(21));
 
-        let v = view(&d, &[], "Season 2", "41-45", NUMBER_DESC);
+        let v = view(&d, &[], "Season 2", "41-45", NUMBER_DESC, |_| true);
         assert_eq!((v.rows.len(), d.episodes[v.rows[0]].episode), (5, Some(45)));
-        assert_eq!(view(&show(vec![]), &[], "", "", ""), EpisodeView::default());
-        assert!(view(&show((1..=30).map(|n| ep(1, n)).collect()), &[], "", "", "").ranges.is_empty());
+        assert_eq!(view(&show(vec![]), &[], "", "", "", |_| true), EpisodeView::default());
+        assert!(view(&show((1..=30).map(|n| ep(1, n)).collect()), &[], "", "", "", |_| true).ranges.is_empty());
     }
 
     #[test]
     fn rating_and_date_sorts_need_the_data() {
         let mut d = show(vec![ep(1, 1), ep(1, 2)]);
-        assert_eq!(view(&d, &[], "", "", RATING_HIGH).sort, NUMBER_ASC);
+        assert_eq!(view(&d, &[], "", "", RATING_HIGH, |_| true).sort, NUMBER_ASC);
         d.episodes[1].rating = Some(9.0);
-        let v = view(&d, &[], "", "", RATING_HIGH);
+        let v = view(&d, &[], "", "", RATING_HIGH, |_| true);
         assert_eq!((v.sorts.len(), v.rows), (4, vec![1, 0]));
     }
 

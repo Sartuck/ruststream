@@ -1,4 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
+import { Ext, Tr } from "ext.slint";
 
 export struct EpisodeItem {
     name: string,
@@ -53,14 +54,18 @@ export component Pressable inherits TouchArea {
     in property <bool> checkable: false;
     in property <bool> checked: false;
     out property <bool> focused: fs.has-focus;
+    callback menu(); // right click, or the Menu key
 
     mouse-cursor: pointer;
     accessible-role: button;
-    accessible-label: name;
+    accessible-label: Tr.s(name);
     accessible-enabled: self.enabled;
     accessible-checkable: checkable;
     accessible-checked: checked;
     accessible-action-default => { if root.enabled { root.clicked(); } }
+    pointer-event(ev) => {
+        if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up { root.menu(); }
+    }
 
     fs := FocusScope {
         enabled: root.enabled;
@@ -68,6 +73,10 @@ export component Pressable inherits TouchArea {
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " {
                 root.clicked();
+                return accept;
+            }
+            if event.text == Key.Menu {
+                root.menu();
                 return accept;
             }
             reject
@@ -121,7 +130,7 @@ component VideoButton inherits Rectangle {
             }
         }
         if label != "" : Text {
-            text: label;
+            text: Tr.s(label);
             color: PlayerTheme.white;
             font-size: 13px;
             font-weight: 500;
@@ -294,7 +303,7 @@ export component ChoiceRow inherits Rectangle {
             padding-bottom: 8px;
             spacing: 2px;
             Text {
-                text: label;
+                text: Tr.s(label);
                 color: selected || ta.has-hover ? fg : fg-muted;
                 font-size: 15px;
                 font-weight: 600;
@@ -302,7 +311,7 @@ export component ChoiceRow inherits Rectangle {
                 wrap: word-wrap;
             }
             if detail != "" : Text {
-                text: detail;
+                text: Tr.s(detail);
                 color: fg-muted;
                 font-size: 12px;
                 min-width: 0px;
@@ -577,7 +586,7 @@ export component CloudStreamPlayer inherits Rectangle {
                 root.seek-delta(-seek-amount-secs);
             } else if double-tap-seek-enabled && rel-x > 0.575 {
                 root.seek-delta(seek-amount-secs);
-            } else {
+            } else if Ext.double-tap-pause {
                 root.toggle-play();
             }
         }
@@ -699,19 +708,19 @@ export component CloudStreamPlayer inherits Rectangle {
             width: Math.max(0px, parent.width - 160px);
             spacing: 2.5px;
 
-            if resolution-text != "" : Text {
+            if Ext.show-info && resolution-text != "" : Text {
                 text: resolution-text;
                 color: PlayerTheme.white;
                 font-size: 14px;
                 horizontal-alignment: center;
             }
-            if video-info-text != "" : Text {
+            if Ext.show-info && video-info-text != "" : Text {
                 text: video-info-text;
                 color: PlayerTheme.meta-line;
                 font-size: 12px;
                 horizontal-alignment: center;
             }
-            Text {
+            if Ext.show-title : Text {
                 text: title;
                 color: PlayerTheme.white;
                 font-size: 14px;
@@ -721,7 +730,7 @@ export component CloudStreamPlayer inherits Rectangle {
                 overflow: elide;
                 max-height: 40px;
             }
-            if episode-title != "" : Text {
+            if Ext.show-title && episode-title != "" : Text {
                 text: episode-title;
                 color: PlayerTheme.white;
                 font-size: 13px;
@@ -1020,6 +1029,20 @@ export component CloudStreamPlayer inherits Rectangle {
                             scrub = self.fraction;
                         }
                     }
+                    // Whole tens of seconds, so that a small move does not ask for a new picture.
+                    property <int> preview-at: self.has-hover ? Math.floor(self.fraction * duration-ms / 10000) : -1;
+                    changed preview-at => { Ext.action("preview", preview-at, ""); }
+                }
+
+                if (seek-ta.has-hover || dragging-seek) && Ext.preview.width > 0 : Rectangle {
+                    width: 200px;
+                    height: 200px * Ext.preview.height / Ext.preview.width;
+                    x: Math.clamp(parent.width * (dragging-seek ? scrub : seek-ta.fraction) - self.width / 2, 0px, parent.width - self.width);
+                    y: -34px - self.height;
+                    border-radius: 6px;
+                    clip: true;
+                    background: #111111;
+                    Image { width: 100%; height: 100%; source: Ext.preview; }
                 }
 
                 // Time under the pointer
@@ -1099,14 +1122,14 @@ export component CloudStreamPlayer inherits Rectangle {
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_aspect_ratio_24.svg");
-                label: resize-text;
+                label: Ext.show-labels ? resize-text : "";
                 name: "Resize: " + resize-text;
                 btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.cycle-resize(); }
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_speed_24.svg");
-                label: speed-text;
+                label: Ext.show-labels ? speed-text : "";
                 name: "Playback speed: " + speed-text;
                 btn-enabled: chrome-active;
                 clicked => {
@@ -1172,15 +1195,24 @@ export component CloudStreamPlayer inherits Rectangle {
             }
             VideoButton {
                 icon: @image-url("icons/ic_baseline_fast_forward_24.svg");
-                label: "Skip OP";
+                label: Ext.show-labels ? "Skip OP" : "";
+                name: "Skip OP";
                 btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.skip-op(); }
             }
             if has-next-episode : VideoButton {
                 icon: @image-url("icons/ic_baseline_skip_next_24.svg");
-                label: "Next episode";
+                label: Ext.show-labels ? "Next episode" : "";
+                name: "Next episode";
                 btn-enabled: chrome-active;
                 clicked => { root.user-interaction(); root.next-episode(); }
+            }
+            VideoButton {
+                icon: @image-url("icons/ic_baseline_more_vert_24.svg");
+                name: "More";
+                tip-anchor: 1;
+                btn-enabled: chrome-active;
+                clicked => { root.user-interaction(); Ext.action("player-menu", "", ""); }
             }
         }
         }
@@ -1312,7 +1344,7 @@ export component CloudStreamPlayer inherits Rectangle {
                 padding: 10px;
                 alignment: space-between;
                 Text {
-                    text: "Episodes";
+                    text: Tr.s("Episodes");
                     color: PlayerTheme.white;
                     font-size: 15px;
                     font-weight: 700;

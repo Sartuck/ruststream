@@ -105,6 +105,8 @@ pub struct Episode {
     pub rating: Option<f32>,
     pub run_time: Option<u32>,
     pub air_date: Option<i64>,
+    /// `None` when the provider does not keep the versions apart.
+    pub dub_status: Option<DubStatus>,
 }
 
 /// Detailed media metadata returned by `MainApi::load`.
@@ -129,6 +131,8 @@ pub struct LoadResponse {
     pub episodes: Vec<Episode>,
     pub stream_url: Option<String>,
     pub sync_ids: HashMap<SyncIdName, String>,
+    /// Web pages or videos
+    pub trailers: Vec<String>,
 }
 
 /// A named horizontal row on the home screen.
@@ -231,6 +235,16 @@ pub struct SubtitleFile {
     pub lang: String,
     pub url: String,
     pub headers: HashMap<String, String>,
+}
+
+/// A copy of a provider that uses another address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SiteClone {
+    pub name: String,
+    /// Name of the provider it copies.
+    pub provider: String,
+    pub url: String,
 }
 
 #[cfg(test)]

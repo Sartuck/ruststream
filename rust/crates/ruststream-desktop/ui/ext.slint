@@ -1,0 +1,102 @@
+// Data and dialogs that Rust fills in. One callback carries every action, so a new feature needs no wiring here.
+export struct MenuItem {
+    label: string,
+    detail: string,
+    value: string,
+    checked: bool,
+}
+
+export struct PrefEntry {
+    key: string,
+    title: string,
+    summary: string,
+    value: string,
+    kind: int, // 0 = opens something, 1 = switch, 2 = text only
+    checked: bool,
+}
+
+export struct PrefSection {
+    category: int, // index in the settings list
+    title: string,
+    rows: [PrefEntry],
+}
+
+export struct DownloadRow {
+    id: string,
+    name: string,
+    status: string,
+    progress: float,
+    state: int, // 0 = running or waiting, 1 = stopped, 2 = done
+}
+
+// Translates app texts; anything unknown comes back as it is.
+export global Tr {
+    in property <string> language;
+    pure callback t(string, string) -> string;
+    // Passing the language makes every text follow a change of it.
+    public pure function s(text: string) -> string { return t(text, language); }
+}
+
+export global Ext {
+    callback action(string, string, string); // name and two arguments
+
+    // Pick list
+    in-out property <string> menu-key; // "" = closed
+    in property <string> menu-title;
+    in property <[MenuItem]> menu-items;
+    in property <bool> menu-multi: false; // stays open, each click flips one
+
+    // Text input
+    in-out property <string> prompt-key; // "" = closed
+    in property <string> prompt-title;
+    in property <string> prompt-hint;
+    in property <string> prompt-label;
+    in property <string> prompt-label2; // "" = one field
+    in-out property <string> prompt-text;
+    in-out property <string> prompt-text2;
+    in property <bool> prompt-secret: false; // hides the last field
+
+    // Text to read
+    in-out property <string> info-title; // "" = closed
+    in property <string> info-text;
+
+    in property <[PrefSection]> prefs: [];
+    in property <[DownloadRow]> downloads: [];
+    in property <string> library-tab;
+    in property <[string]> library-tabs: [];
+    in property <string> library-sort;
+    in-out property <string> library-query;
+    in property <bool> library-loading: false;
+    in property <[string]> search-history: [];
+    in property <[string]> suggestions: [];
+    in property <bool> searching: false;
+    in-out property <bool> searched: false;
+    in property <bool> grouped: true;
+    in property <bool> more-home: false;
+    in property <bool> random-button: false;
+    in property <length> poster-width: 150px;
+    in property <bool> poster-titles: true;
+    in property <bool> poster-badges: true;
+
+    // Title page
+    in property <string> facts; // rating, length and status
+    in property <[string]> tags: [];
+    in property <string> cast;
+    in property <string> next-airing;
+    in property <bool> has-trailer: false;
+    in property <bool> favorite: false;
+    in property <bool> subscribed: false;
+    in property <string> watch-status; // "" = not in the library
+    in property <string> dub-choice; // "" = the title has one version
+    in property <string> resume-label;
+
+    // Player
+    in-out property <bool> pip: false;
+    in property <image> preview;
+    in property <bool> show-title: true;
+    in property <bool> show-info: true;
+    in property <bool> show-labels: true;
+    in property <bool> direct: false; // a file or address, not an episode of the open title
+    in property <string> casting; // name of the receiver
+    in property <bool> double-tap-pause: true;
+}

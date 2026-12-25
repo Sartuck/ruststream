@@ -1,11 +1,15 @@
+mod challenge;
 pub mod cs3_android;
 pub mod declarative;
+mod site_clone;
+
+pub use challenge::Challenges;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -13,10 +17,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use ruststream_core::api::{LinkEvent, LinkSink, MainApi, MainPageRequest, ProviderInfo};
 use ruststream_core::error::RustStreamError;
 use ruststream_core::models::{
-    ExtractorLink, HomePageResponse, LoadResponse, SearchResponse, SubtitleFile, TvType,
+    ExtractorLink, HomePageResponse, LoadResponse, SearchResponse, SubtitleFile, TvType, SiteClone,
 };
 use ruststream_core::registry::ApiHolder;
-use ruststream_http::client::{HttpClient, HttpConfig, ProviderSession};
+use ruststream_http::client::{is_cloudflare_challenge, HttpClient, HttpConfig, ProviderSession};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +36,7 @@ pub const MAX_GUEST_IO_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(15);
 pub const DEFAULT_LOAD_LINKS_DEADLINE: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CHALLENGE_RUNS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -151,6 +156,7 @@ pub fn resolve_repo_url_candidates(url: &str) -> Vec<String> {
 /// Manages extension repositories and installed `.wasm` plugins on disk.
 pub struct PluginManager {
     dir: PathBuf,
+    challenges: Arc<Challenges>,
 }
 
 impl PluginManager {
@@ -158,7 +164,12 @@ impl PluginManager {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)
             .map_err(|e| RustStreamError::ErrorLoading(format!("create plugins dir: {e}")))?;
-        Ok(Self { dir })
+        Ok(Self { dir, challenges: Arc::default() })
+    }
+
+    pub fn with_challenges(mut self, challenges: Arc<Challenges>) -> Self {
+        self.challenges = challenges;
+        self
     }
 
     pub async fn fetch_repo(
@@ -331,19 +342,31 @@ impl PluginManager {
     }
 
     pub fn load_all(&self, holder: &ApiHolder) -> Result<Vec<Arc<dyn MainApi>>, RustStreamError> {
+        self.load_files(holder, None)
+    }
+
+    /// Every installed provider, or only the named one, working on another site.
+    fn load_files(
+        &self,
+        holder: &ApiHolder,
+        only: Option<(&str, (String, String))>,
+    ) -> Result<Vec<Arc<dyn MainApi>>, RustStreamError> {
+        let wanted = |p: &dyn MainApi| only.as_ref().is_none_or(|(name, _)| p.info().name == *name);
         let mut out: Vec<Arc<dyn MainApi>> = Vec::new();
         for name in self.list_installed()? {
             let wasm_path = self.plugin_path_ext(&name, "wasm");
-            let policy = match self.load_permissions(&name) {
+            let mut policy = match self.load_permissions(&name) {
                 Some(perms) => HostHttpPolicy::from_permissions(&perms),
                 None => HostHttpPolicy::default(),
             };
+            policy.mirror = only.as_ref().map(|(_, mirror)| mirror.clone());
             match std::fs::read(&wasm_path)
                 .map_err(|e| RustStreamError::ErrorLoading(format!("read plugin `{name}`: {e}")))
                 .and_then(|bytes| {
                     let http = HttpClient::new(HttpConfig::default())?;
-                    WasmPlugin::from_bytes_with_policy(&bytes, http, policy)
+                    WasmPlugin::from_bytes_with_solver(&bytes, http, policy, Arc::clone(&self.challenges))
                 }) {
+                Ok(plugin) if !wanted(&plugin) => {}
                 Ok(plugin) => out.push(Arc::new(plugin.with_holder(Arc::new(holder.clone())))),
                 Err(e) => eprintln!("skipping plugin `{name}`: {e}"),
             }
@@ -362,10 +385,39 @@ impl PluginManager {
                 match std::fs::read_to_string(&path)
                     .map_err(|e| RustStreamError::ErrorLoading(e.to_string()))
                     .and_then(|json| declarative::DeclarativeProvider::from_json(&json))
+                    .map(|p| match &only {
+                        Some((_, (from, to))) => p.on_site(from, to),
+                        None => p,
+                    })
                 {
-                    Ok(prov) => out.push(Arc::new(prov)),
+                    Ok(prov) if !wanted(&prov) => {}
+                    Ok(prov) => out.push(Arc::new(prov.with_challenges(Arc::clone(&self.challenges)))),
                     Err(e) => eprintln!("skipping declarative provider `{}`: {e}", path.display()),
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build the copies of providers that the user asked for. One that fails is skipped.
+    pub fn load_clones(&self, holder: &ApiHolder, clones: &[SiteClone]) -> Result<Vec<Arc<dyn MainApi>>, RustStreamError> {
+        let mut out = Vec::new();
+        if clones.is_empty() {
+            return Ok(out);
+        }
+        let originals = self.load_files(holder, None)?;
+        for clone in clones {
+            let made = originals
+                .iter()
+                .find(|p| p.info().name == clone.provider)
+                .ok_or_else(|| RustStreamError::NotFound(format!("`{}` is not installed", clone.provider)))
+                .and_then(|p| Ok((site_clone::origin(&p.info().main_url)?, site_clone::origin(&clone.url)?)))
+                .and_then(|mirror| self.load_files(holder, Some((&clone.provider, mirror))))
+                .and_then(|mut p| p.pop().ok_or_else(|| RustStreamError::NotFound(clone.provider.clone())))
+                .and_then(|p| site_clone::ClonedProvider::new(p, clone));
+            match made {
+                Ok(p) => out.push(Arc::new(p) as Arc<dyn MainApi>),
+                Err(e) => eprintln!("skipping clone `{}`: {e}", clone.name),
             }
         }
         Ok(out)
@@ -376,22 +428,10 @@ impl PluginManager {
     }
 }
 
-/// Permissioned hook to solve anti-bot/Cloudflare challenges (e.g. via Tauri hidden WebView).
+/// Shows the user an anti-bot/Cloudflare challenge and returns the browser session that passed it.
 #[async_trait]
 pub trait ChallengeSolver: Send + Sync {
     async fn solve(&self, url: &str) -> Result<ProviderSession, RustStreamError>;
-}
-
-/// Default fail-closed challenge solver when no WebView solver is wired.
-pub struct NoopChallengeSolver;
-
-#[async_trait]
-impl ChallengeSolver for NoopChallengeSolver {
-    async fn solve(&self, _url: &str) -> Result<ProviderSession, RustStreamError> {
-        Err(RustStreamError::Unsupported(
-            "challenge solver not available in this runtime".into(),
-        ))
-    }
 }
 
 /// Network security policy enforced on `host_http_get` and `host_http_request`.
@@ -403,6 +443,8 @@ pub struct HostHttpPolicy {
     pub allow_challenge_solver: bool,
     pub max_response_bytes: usize,
     pub max_redirects: usize,
+    /// Send requests for the first site to the second: the plugin is a clone.
+    pub mirror: Option<(String, String)>,
 }
 
 impl Default for HostHttpPolicy {
@@ -414,11 +456,19 @@ impl Default for HostHttpPolicy {
             allow_challenge_solver: false,
             max_response_bytes: MAX_GUEST_IO_BYTES,
             max_redirects: 5,
+            mirror: None,
         }
     }
 }
 
 impl HostHttpPolicy {
+    fn on_mirror(&self, url: &str) -> String {
+        match &self.mirror {
+            Some((from, to)) => site_clone::swap_origin(url, from, to),
+            None => url.to_string(),
+        }
+    }
+
     pub fn from_permissions(perms: &PluginPermissions) -> Self {
         Self {
             block_private_ips: !perms.allow_lan,
@@ -436,6 +486,7 @@ impl HostHttpPolicy {
             allow_challenge_solver: false,
             max_response_bytes: MAX_GUEST_IO_BYTES,
             max_redirects: 5,
+            mirror: None,
         }
     }
 }
@@ -541,6 +592,7 @@ pub async fn validate_media_url(raw_url: &str, allow_lan: bool) -> Result<Url, R
         allow_challenge_solver: false,
         max_response_bytes: MAX_GUEST_IO_BYTES,
         max_redirects: 5,
+        mirror: None,
     };
     let (url, _, _) = validate_and_resolve_url(raw_url, &policy).await?;
     Ok(url)
@@ -556,13 +608,14 @@ fn url_origin(url: &Url) -> (String, String, Option<u16>) {
 
 async fn execute_host_http(
     policy: &HostHttpPolicy,
+    challenges: &Challenges,
     method: &str,
     url: &str,
     headers: Option<&HashMap<String, String>>,
     body: Option<&str>,
     form: Option<&HashMap<String, String>>,
 ) -> Result<String, RustStreamError> {
-    let mut current_url = url.to_string();
+    let mut current_url = policy.on_mirror(url);
     let mut current_method = method.to_ascii_uppercase();
     let mut current_body = body.map(str::to_string);
     let mut current_form = form.cloned();
@@ -588,9 +641,14 @@ async fn execute_host_http(
             .map_err(|e| RustStreamError::Network(e.to_string()))?;
 
         let mut builder = client.request(req_method, parsed_url.clone());
-        if !current_headers.is_empty() {
+        // Added per hop and never stored, so a session cannot follow a redirect to another host.
+        let mut hop_headers = current_headers.clone();
+        if let Some(session) = challenges.session_for(&current_url) {
+            session.apply_to_headers(&mut hop_headers);
+        }
+        if !hop_headers.is_empty() {
             let mut map = HeaderMap::new();
-            for (k, v) in &current_headers {
+            for (k, v) in &hop_headers {
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -610,6 +668,10 @@ async fn execute_host_http(
             .send()
             .await
             .map_err(|e| RustStreamError::Network(e.to_string()))?;
+
+        if is_cloudflare_challenge(resp.headers()) {
+            return Err(RustStreamError::CloudflareChallenge(parsed_url.into()));
+        }
 
         if resp.status().is_redirection() {
             let Some(loc) = resp.headers().get(reqwest::header::LOCATION) else {
@@ -680,10 +742,29 @@ async fn execute_host_http(
 struct HostData {
     policy: HostHttpPolicy,
     limits: StoreLimits,
-    challenge_solver: Arc<dyn ChallengeSolver>,
+    challenges: Arc<Challenges>,
     link_sink: Option<LinkSink>,
     holder: Option<Arc<ApiHolder>>,
     extractor_depth: u8,
+    /// URL a Cloudflare challenge stopped during the current run.
+    blocked: Option<String>,
+}
+
+impl HostData {
+    async fn http(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+        body: Option<&str>,
+        form: Option<&HashMap<String, String>>,
+    ) -> Result<String, RustStreamError> {
+        let res = execute_host_http(&self.policy, &self.challenges, method, url, headers, body, form).await;
+        if let Err(RustStreamError::CloudflareChallenge(url)) = &res {
+            self.blocked = Some(url.clone());
+        }
+        res
+    }
 }
 
 /// Advances the engine epoch so running guests yield and deadlines can fire. Stops when dropped,
@@ -859,7 +940,7 @@ pub struct WasmPlugin {
     engine: Engine,
     module: Module,
     policy: HostHttpPolicy,
-    challenge_solver: Arc<dyn ChallengeSolver>,
+    challenges: Arc<Challenges>,
     holder: Option<Arc<ApiHolder>>,
     deadline: Duration,
     load_links_deadline: Duration,
@@ -881,14 +962,14 @@ impl WasmPlugin {
         http: HttpClient,
         policy: HostHttpPolicy,
     ) -> Result<Self, RustStreamError> {
-        Self::from_bytes_with_solver(bytes, http, policy, Arc::new(NoopChallengeSolver))
+        Self::from_bytes_with_solver(bytes, http, policy, Arc::default())
     }
 
     pub fn from_bytes_with_solver(
         bytes: &[u8],
         http: HttpClient,
         policy: HostHttpPolicy,
-        challenge_solver: Arc<dyn ChallengeSolver>,
+        challenges: Arc<Challenges>,
     ) -> Result<Self, RustStreamError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             let bytes = bytes.to_vec();
@@ -897,7 +978,7 @@ impl WasmPlugin {
                     .enable_all()
                     .build()
                     .map_err(|e| RustStreamError::ErrorLoading(e.to_string()))?
-                    .block_on(Self::from_bytes_async_with_solver(&bytes, http, policy, challenge_solver))
+                    .block_on(Self::from_bytes_async_with_solver(&bytes, http, policy, challenges))
             })
             .join()
             .map_err(|_| RustStreamError::ErrorLoading("wasm init thread panicked".into()))?
@@ -906,7 +987,7 @@ impl WasmPlugin {
                 .enable_all()
                 .build()
                 .map_err(|e| RustStreamError::ErrorLoading(e.to_string()))?
-                .block_on(Self::from_bytes_async_with_solver(bytes, http, policy, challenge_solver))
+                .block_on(Self::from_bytes_async_with_solver(bytes, http, policy, challenges))
         }
     }
 
@@ -915,14 +996,14 @@ impl WasmPlugin {
         http: HttpClient,
         policy: HostHttpPolicy,
     ) -> Result<Self, RustStreamError> {
-        Self::from_bytes_async_with_solver(bytes, http, policy, Arc::new(NoopChallengeSolver)).await
+        Self::from_bytes_async_with_solver(bytes, http, policy, Arc::default()).await
     }
 
     pub async fn from_bytes_async_with_solver(
         bytes: &[u8],
         _http: HttpClient,
         policy: HostHttpPolicy,
-        challenge_solver: Arc<dyn ChallengeSolver>,
+        challenges: Arc<Challenges>,
     ) -> Result<Self, RustStreamError> {
         let mut config = Config::new();
         config.epoch_interruption(true);
@@ -933,7 +1014,7 @@ impl WasmPlugin {
         let _ticker = EpochTicker::start(&engine);
         let (info, state) = tokio::time::timeout(
             DEFAULT_CALL_DEADLINE,
-            Self::build_initial_state(&engine, &module, policy.clone(), Arc::clone(&challenge_solver)),
+            Self::build_initial_state(&engine, &module, policy.clone(), Arc::clone(&challenges)),
         )
         .await
         .map_err(|_| RustStreamError::ErrorLoading("plugin start-up deadline exceeded".into()))??;
@@ -942,7 +1023,7 @@ impl WasmPlugin {
             engine,
             module,
             policy,
-            challenge_solver,
+            challenges,
             holder: None,
             deadline: DEFAULT_CALL_DEADLINE,
             load_links_deadline: DEFAULT_LOAD_LINKS_DEADLINE,
@@ -962,8 +1043,7 @@ impl WasmPlugin {
                             eprintln!("host_http_get: read_guest_str failed");
                             return 0;
                         };
-                        let policy = caller.data().policy.clone();
-                        let body = match execute_host_http(&policy, "GET", &url, None, None, None).await {
+                        let body = match caller.data_mut().http("GET", &url, None, None, None).await {
                             Ok(b) => b,
                             Err(e) => {
                                 eprintln!("host_http_get error: {e}");
@@ -987,9 +1067,7 @@ impl WasmPlugin {
                         let Ok(req) = serde_json::from_str::<HostHttpRequest>(&req_json) else {
                             return 0;
                         };
-                        let policy = caller.data().policy.clone();
-                        let body = match execute_host_http(
-                            &policy,
+                        let body = match caller.data_mut().http(
                             &req.method,
                             &req.url,
                             req.headers.as_ref(),
@@ -1147,11 +1225,13 @@ impl WasmPlugin {
                             return 0;
                         };
                         let policy = caller.data().policy.clone();
+                        let url = policy.on_mirror(&url);
                         if validate_and_resolve_url(&url, &policy).await.is_err() {
                             return 0;
                         }
-                        let solver = caller.data().challenge_solver.clone();
-                        let Ok(session) = solver.solve(&url).await else {
+                        // A person needs longer than the call deadline: ask after the call, then run it again.
+                        let Some(session) = caller.data().challenges.session_for(&url) else {
+                            caller.data_mut().blocked = Some(url);
                             return 0;
                         };
                         let Ok(json) = serde_json::to_string(&session) else {
@@ -1263,7 +1343,7 @@ impl WasmPlugin {
     fn new_store(
         engine: &Engine,
         policy: HostHttpPolicy,
-        challenge_solver: Arc<dyn ChallengeSolver>,
+        challenges: Arc<Challenges>,
         link_sink: Option<LinkSink>,
         holder: Option<Arc<ApiHolder>>,
     ) -> Store<HostData> {
@@ -1279,10 +1359,11 @@ impl WasmPlugin {
             HostData {
                 policy,
                 limits,
-                challenge_solver,
+                challenges,
                 link_sink,
                 holder,
                 extractor_depth: 0,
+                blocked: None,
             },
         );
         store.limiter(|data| &mut data.limits);
@@ -1295,9 +1376,9 @@ impl WasmPlugin {
         engine: &Engine,
         module: &Module,
         policy: HostHttpPolicy,
-        challenge_solver: Arc<dyn ChallengeSolver>,
+        challenges: Arc<Challenges>,
     ) -> Result<(ProviderInfo, WasmState), RustStreamError> {
-        let mut store = Self::new_store(engine, policy, challenge_solver, None, None);
+        let mut store = Self::new_store(engine, policy, challenges, None, None);
         let linker = Self::build_linker(engine)?;
         let instance = linker
             .instantiate_async(&mut store, module)
@@ -1362,16 +1443,51 @@ impl WasmPlugin {
         self
     }
 
+    /// Run a guest call; if a challenge stopped it, let the user clear it and run it again.
+    async fn run_cleared<T, F, Fut>(&self, run: F) -> Result<T, RustStreamError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = (Result<T, RustStreamError>, Option<String>)>,
+    {
+        let mut runs = 1;
+        loop {
+            let start = Instant::now();
+            let (result, blocked) = run().await;
+            let Some(url) = blocked else {
+                return result;
+            };
+            if runs < MAX_CHALLENGE_RUNS && self.challenges.clear(&url, start).await {
+                runs += 1;
+                continue;
+            }
+            return result.map_err(|_| RustStreamError::CloudflareChallenge(url));
+        }
+    }
+
     async fn run_load_links_stream(
         &self,
         data: &str,
         sink: LinkSink,
     ) -> Result<(), RustStreamError> {
+        self.run_cleared(|| async {
+            let mut blocked = None;
+            let result = self.load_links_once(data, sink.clone(), &mut blocked).await;
+            (result, blocked)
+        })
+        .await
+    }
+
+    async fn load_links_once(
+        &self,
+        data: &str,
+        sink: LinkSink,
+        blocked: &mut Option<String>,
+    ) -> Result<(), RustStreamError> {
         let payload = serde_json::to_vec(&data).map_err(|e| RustStreamError::Parse(e.to_string()))?;
         let mut store = Self::new_store(
             &self.engine,
             self.policy.clone(),
-            Arc::clone(&self.challenge_solver),
+            Arc::clone(&self.challenges),
             Some(sink.clone()),
             self.holder.clone(),
         );
@@ -1412,8 +1528,10 @@ impl WasmPlugin {
             // The store is dropped after this call, so nothing needs a guest `dealloc`.
             read_packed(&memory, &store, packed).map(Some)
         };
-        let Some(out) = tokio::time::timeout(self.load_links_deadline, call)
-            .await
+        let out = tokio::time::timeout(self.load_links_deadline, call).await;
+        // The timed-out future borrowed the store; it is gone by now.
+        *blocked = store.data_mut().blocked.take();
+        let Some(out) = out
             .map_err(|_| RustStreamError::ErrorLoading("rs_load_links deadline exceeded".into()))??
         else {
             return Ok(());
@@ -1441,6 +1559,20 @@ impl WasmPlugin {
     ) -> Result<Res, RustStreamError> {
         let payload =
             serde_json::to_vec(req).map_err(|e| RustStreamError::Parse(e.to_string()))?;
+        self.run_cleared(|| async {
+            let mut blocked = None;
+            let result = self.call_once(export, &payload, &mut blocked).await;
+            (result, blocked)
+        })
+        .await
+    }
+
+    async fn call_once<Res: for<'de> Deserialize<'de>>(
+        &self,
+        export: &str,
+        payload: &[u8],
+        blocked: &mut Option<String>,
+    ) -> Result<Res, RustStreamError> {
         let mut guard = self.inner.lock().await;
         let WasmState {
             store,
@@ -1455,9 +1587,10 @@ impl WasmPlugin {
             .map_err(|e| RustStreamError::Unsupported(format!("wasm export `{export}`: {e}")))?;
 
         store.set_epoch_deadline(1);
+        store.data_mut().blocked = None;
         let _ticker = EpochTicker::start(&self.engine);
         let call = async {
-            let args = write_request(store, memory, alloc, &payload).await?;
+            let args = write_request(store, memory, alloc, payload).await?;
             let packed = func
                 .call_async(&mut *store, args)
                 .await
@@ -1474,7 +1607,9 @@ impl WasmPlugin {
             }
             Ok::<_, RustStreamError>(out)
         };
-        let out = tokio::time::timeout(self.deadline, call).await.map_err(|_| {
+        let out = tokio::time::timeout(self.deadline, call).await;
+        *blocked = store.data_mut().blocked.take();
+        let out = out.map_err(|_| {
             RustStreamError::ErrorLoading(format!("{export} deadline exceeded (trap/timeout)"))
         })??;
         if out.trim().is_empty() {
@@ -1599,7 +1734,7 @@ impl MainApi for WasmPlugin {
     }
 
     fn load_links_timeout(&self) -> Option<Duration> {
-        Some(self.load_links_deadline)
+        Some(self.load_links_deadline + challenge::SOLVE_ALLOWANCE)
     }
 
     fn allow_lan(&self) -> bool {
@@ -1951,7 +2086,7 @@ mod tests {
 
         let mut policy = HostHttpPolicy::permissive_for_tests();
         policy.https_only = true; // will block http:// redirect target
-        let err = execute_host_http(&policy, "GET", &format!("http://{addr}/start"), None, None, None)
+        let err = execute_host_http(&policy, &Challenges::default(), "GET", &format!("http://{addr}/start"), None, None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("blocked"));
@@ -2115,7 +2250,7 @@ mod tests {
             &wasm,
             http.clone(),
             HostHttpPolicy::default(),
-            Arc::new(MockSolver),
+            Arc::new(Challenges::with_solver(Arc::new(MockSolver))),
         )
         .unwrap();
         assert!(denied.search("x", 1).await.is_err());
@@ -2127,7 +2262,7 @@ mod tests {
             &wasm,
             http,
             allowed_policy,
-            Arc::new(MockSolver),
+            Arc::new(Challenges::with_solver(Arc::new(MockSolver))),
         )
         .unwrap();
         let raw_err = allowed.search("x", 1).await.unwrap_err().to_string();
@@ -2208,7 +2343,7 @@ mod tests {
         });
 
         let policy = HostHttpPolicy::permissive_for_tests();
-        let err = execute_host_http(&policy, "GET", &format!("http://{origin_addr}/403"), None, None, None)
+        let err = execute_host_http(&policy, &Challenges::default(), "GET", &format!("http://{origin_addr}/403"), None, None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -2218,6 +2353,7 @@ mod tests {
         hdrs.insert("Cookie".into(), "sid=123".into());
         let body = execute_host_http(
             &policy,
+            &Challenges::default(),
             "GET",
             &format!("http://{origin_addr}/redir"),
             Some(&hdrs),

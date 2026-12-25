@@ -66,6 +66,19 @@ pub struct Episode {
     pub season: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Minutes
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_time: Option<u32>,
+    /// Unix milliseconds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_date: Option<i64>,
+    /// `Subbed` or `Dubbed`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dub_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -82,6 +95,20 @@ pub struct LoadResponse {
     pub poster_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub year: Option<i32>,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f32>,
+    /// Minutes
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u32>,
+    /// `Completed` or `Ongoing`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub actors: Vec<String>,
+    pub recommendations: Vec<SearchResponse>,
+    /// Keyed by `MyAnimeList`, `AniList`, `Kitsu`, `Simkl`, `Imdb` or `Tmdb`.
+    pub sync_ids: HashMap<String, String>,
+    pub trailers: Vec<String>,
     pub episodes: Vec<Episode>,
 }
 

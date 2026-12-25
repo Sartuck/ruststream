@@ -1,4 +1,5 @@
 import { Pressable } from "player.slint";
+import { Ext, Tr } from "ext.slint";
 
 export struct MediaCard {
     name: string,
@@ -8,6 +9,7 @@ export struct MediaCard {
     quality: string,
     year: string,
     poster: image,
+    progress: float, // 0 = not started
 }
 
 export global Theme {
@@ -87,7 +89,7 @@ export component ActionButton inherits Rectangle {
             }
         }
         Text {
-            text: label;
+            text: Tr.s(label);
             color: fg;
             font-size: 14px;
             font-weight: 600;
@@ -129,7 +131,7 @@ export component NavButton inherits Rectangle {
     }
     Text {
         y: 40px;
-        text: label;
+        text: Tr.s(label);
         color: active || ta.has-hover ? Theme.text : Theme.muted;
         font-size: 11px;
         font-weight: active ? 700 : 500;
@@ -156,7 +158,7 @@ export component Chip inherits Rectangle {
         padding-left: 14px;
         padding-right: 14px;
         Text {
-            text: label;
+            text: Tr.s(label);
             color: selected ? Theme.on-primary : Theme.text;
             font-size: 13px;
             font-weight: 600;
@@ -196,14 +198,14 @@ export component EmptyState inherits VerticalLayout {
         }
     }
     Text {
-        text: title;
+        text: Tr.s(title);
         color: Theme.text;
         font-size: 16px;
         font-weight: 600;
         horizontal-alignment: center;
     }
     Text {
-        text: hint;
+        text: Tr.s(hint);
         color: Theme.muted;
         font-size: 14px;
         horizontal-alignment: center;
@@ -216,7 +218,7 @@ export component PrefGroup inherits VerticalLayout {
     in property <string> title;
     spacing: 8px;
     if title != "" : Text {
-        text: title;
+        text: Tr.s(title);
         color: Theme.muted;
         font-size: 13px;
         font-weight: 600;
@@ -250,7 +252,7 @@ export component PrefRow inherits Rectangle {
 
     ta := Press {
         enabled: interactive;
-        name: title + (value != "" ? ", " + value : "");
+        name: Tr.s(title) + (value != "" ? ", " + Tr.s(value) : "");
         ring-radius: 8px;
         checkable: root.checkable;
         checked: root.checked;
@@ -279,7 +281,7 @@ export component PrefRow inherits Rectangle {
             padding-bottom: 10px;
             spacing: 2px;
             Text {
-                text: title;
+                text: Tr.s(title);
                 color: Theme.text;
                 font-size: 15px;
                 font-weight: 600;
@@ -287,7 +289,7 @@ export component PrefRow inherits Rectangle {
                 wrap: word-wrap;
             }
             if summary != "" : Text {
-                text: summary;
+                text: Tr.s(summary);
                 color: Theme.muted;
                 font-size: 13px;
                 min-width: 0px;
@@ -297,7 +299,7 @@ export component PrefRow inherits Rectangle {
         HorizontalLayout {
             horizontal-stretch: 0;
             if value != "" : Text {
-                text: value;
+                text: Tr.s(value);
                 color: Theme.muted;
                 font-size: 14px;
                 vertical-alignment: center;
@@ -368,7 +370,7 @@ export component Modal inherits Rectangle {
             padding: 24px;
             spacing: 16px;
             Text {
-                text: title;
+                text: Tr.s(title);
                 color: Theme.text;
                 font-size: 20px;
                 font-weight: 700;
@@ -381,11 +383,11 @@ export component Modal inherits Rectangle {
 
 export component PosterCard inherits Rectangle {
     in property <MediaCard> card;
-    in property <length> card-width: 150px;
+    in property <length> card-width: Ext.poster-width;
     callback clicked();
 
     width: card-width;
-    height: card-width * 1.5 + 50px;
+    height: card-width * 1.5 + (Ext.poster-titles ? 50px : 0px);
 
     Rectangle {
         y: 0px;
@@ -413,8 +415,14 @@ export component PosterCard inherits Rectangle {
             background: ta.pressed ? #00000059 : (ta.has-hover ? #00000033 : transparent);
             animate background { duration: 120ms; }
         }
+        if card.progress > 0 : Rectangle {
+            y: parent.height - 4px;
+            height: 4px;
+            background: #ffffff66;
+            Rectangle { x: 0px; width: parent.width * Math.min(card.progress, 1); background: Theme.primary; }
+        }
         // Always over a poster, so not themed
-        Rectangle {
+        if Ext.poster-badges : Rectangle {
             x: 8px;
             y: 8px;
             width: badge.preferred-width;
@@ -434,7 +442,7 @@ export component PosterCard inherits Rectangle {
             }
         }
     }
-    Text {
+    if Ext.poster-titles : Text {
         x: 0px;
         y: card-width * 1.5 + 8px;
         width: 100%;
@@ -444,7 +452,7 @@ export component PosterCard inherits Rectangle {
         font-weight: 600;
         overflow: elide;
     }
-    Text {
+    if Ext.poster-titles : Text {
         x: 0px;
         y: card-width * 1.5 + 29px;
         width: 100%;
@@ -458,6 +466,7 @@ export component PosterCard inherits Rectangle {
         ring-radius: 10px;
         ring-offset: 2px;
         clicked => { root.clicked(); }
+        menu => { Ext.action("card-menu", card.api_name, card.url); }
     }
 }
 
@@ -467,9 +476,9 @@ export component PosterGrid inherits Rectangle {
     callback opened(MediaCard);
 
     property <length> gap: 16px;
-    property <int> columns: Math.max(1, Math.floor((self.width + gap) / (150px + gap)));
+    property <int> columns: Math.max(1, Math.floor((self.width + gap) / (Ext.poster-width + gap)));
     property <length> card-width: (self.width - gap * (columns - 1)) / columns;
-    property <length> row-height: card-width * 1.5 + 50px + gap;
+    property <length> row-height: card-width * 1.5 + (Ext.poster-titles ? 50px : 0px) + gap;
 
     height: Math.ceil(cards.length / columns) * row-height;
 
@@ -619,7 +628,7 @@ export component Toast inherits Rectangle {
 
     label := Text {
         max-width: 480px;
-        text: shown;
+        text: Tr.s(shown);
         color: Theme.text;
         font-size: 14px;
         wrap: word-wrap;

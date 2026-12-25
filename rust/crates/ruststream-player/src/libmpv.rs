@@ -772,6 +772,7 @@ impl PlayerBackend for LibmpvBackend {
         }
 
         let subtitles = subtitles.to_vec();
+        let audio_tracks = link.audio_tracks.clone();
         let handle = Arc::clone(&self.handle);
         let start_ms = opts.start_ms;
         tokio::task::spawn_blocking(move || {
@@ -788,6 +789,12 @@ impl PlayerBackend for LibmpvBackend {
                 };
                 if let Err(e) = res {
                     eprintln!("subtitle load warning: {e}");
+                }
+            }
+            for a in &audio_tracks {
+                let lang = a.lang.as_deref().unwrap_or_default();
+                if let Err(e) = h.command(&["audio-add", &a.url, "auto", lang, lang]) {
+                    eprintln!("audio track warning: {e}");
                 }
             }
             if start_ms > 0 {
@@ -875,6 +882,18 @@ impl PlayerBackend for LibmpvBackend {
                     let val = id.map(|i| i.to_string()).unwrap_or_else(|| "auto".into());
                     h.set_property("vid", &val)?;
                 }
+                PlayerCommand::AddTrack { audio, url, title, lang } => {
+                    let cmd = if audio { "audio-add" } else { "sub-add" };
+                    h.command(&[cmd, &url, "select", &title, &lang])?;
+                }
+                PlayerCommand::SetProperties(list) => {
+                    for (name, value) in list {
+                        // Older mpv versions lack some of these; the rest still apply.
+                        if let Err(e) = h.set_property(name, &value) {
+                            eprintln!("player setting ignored: {e}");
+                        }
+                    }
+                }
                 PlayerCommand::Stop => {
                     h.command(&["stop"])?;
                     let _ = h.set_property("force-window", "no");
@@ -941,8 +960,108 @@ impl PlayerBackend for LibmpvBackend {
     }
 }
 
+/// A second, invisible player that takes still frames for the seek bar.
+pub struct FrameGrabber {
+    backend: LibmpvBackend,
+    url: tokio::sync::Mutex<Option<String>>,
+}
+
+impl FrameGrabber {
+    pub fn new() -> Result<Self, RustStreamError> {
+        let backend = LibmpvBackend::new_embedded()?;
+        if let Ok(h) = backend.handle.lock() {
+            for (name, value) in [
+                ("vo", "null"),
+                ("ao", "null"),
+                ("aid", "no"),
+                ("sid", "no"),
+                ("hwdec", "no"),
+                ("vf", "scale=240:-2"),
+                ("demuxer-max-bytes", "4MiB"),
+                ("demuxer-readahead-secs", "0"),
+                ("screenshot-format", "jpg"),
+                ("screenshot-jpeg-quality", "75"),
+            ] {
+                h.set_property(name, value)?;
+            }
+        }
+        Ok(Self { backend, url: tokio::sync::Mutex::new(None) })
+    }
+
+    /// Write the key frame nearest to `position_ms` to `out`, a `.jpg` path.
+    pub async fn grab(
+        &self,
+        link: &ExtractorLink,
+        position_ms: u64,
+        out: &std::path::Path,
+    ) -> Result<(), RustStreamError> {
+        let mut url = self.url.lock().await;
+        if url.as_deref() != Some(&link.url) {
+            *url = None;
+            let video = ExtractorLink { audio_tracks: Vec::new(), ..link.clone() };
+            self.backend.load(&video, &[]).await?;
+            self.backend.send(PlayerCommand::Pause).await?;
+            *url = Some(link.url.clone());
+        }
+        let out = out.to_string_lossy().into_owned();
+        let handle = Arc::clone(&self.backend.handle);
+        tokio::task::spawn_blocking(move || {
+            let h = handle.lock().map_err(|_| RustStreamError::ErrorLoading("libmpv lock poisoned".into()))?;
+            h.command(&["seek", &format!("{:.3}", position_ms as f64 / 1000.0), "absolute+keyframes"])?;
+            // `seeking` turns true with the command and false once the new frame is there.
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(20));
+                if h.get_flag("seeking") == Some(false) {
+                    return h.command(&["screenshot-to-file", &out, "video"]);
+                }
+            }
+            Err(RustStreamError::ErrorLoading("no preview frame in time".into()))
+        })
+        .await
+        .map_err(|e| RustStreamError::ErrorLoading(e.to_string()))?
+    }
+
+    /// Close the stream, so that it stops using the network.
+    pub async fn close(&self) {
+        *self.url.lock().await = None;
+        let _ = self.backend.send(PlayerCommand::Stop).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Needs libmpv and ffmpeg, so it runs only when asked for:
+    /// `RUSTSTREAM_LIBMPV=... RUSTSTREAM_TEST_VIDEO=... cargo test -p ruststream-player -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn grabs_a_frame_and_adds_tracks_with_real_libmpv() {
+        let video = std::env::var("RUSTSTREAM_TEST_VIDEO").unwrap();
+        let link = ExtractorLink::new("t", "t", video, false);
+        let out = std::env::temp_dir().join(format!("rs_frame_{}.jpg", std::process::id()));
+        let grabber = FrameGrabber::new().unwrap();
+        for position in [2_000, 6_000] {
+            let _ = std::fs::remove_file(&out);
+            grabber.grab(&link, position, &out).await.unwrap();
+            assert!(std::fs::read(&out).unwrap().starts_with(&[0xff, 0xd8]));
+        }
+        grabber.close().await;
+
+        let sub = std::env::temp_dir().join(format!("rs_sub_{}.srt", std::process::id()));
+        std::fs::write(&sub, "1\n00:00:00,000 --> 00:00:09,000\nHi\n").unwrap();
+        let player = &grabber.backend;
+        player.load(&link, &[]).await.unwrap();
+        let add = PlayerCommand::AddTrack {
+            audio: false,
+            url: sub.to_string_lossy().into_owned(),
+            title: "Mine".into(),
+            lang: "en".into(),
+        };
+        player.send(add).await.unwrap();
+        let tracks = player.state().await.tracks;
+        assert!(tracks.iter().any(|t| t.track_type == "sub" && t.title.as_deref() == Some("Mine")), "{tracks:?}");
+        let _ = (std::fs::remove_file(&out), std::fs::remove_file(&sub));
+    }
+
     use super::*;
 
     #[test]

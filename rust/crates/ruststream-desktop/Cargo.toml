@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 async-trait.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 ruststream-app = { path = "../ruststream-app" }
@@ -14,8 +15,16 @@ ruststream-http = { path = "../ruststream-http" }
 ruststream-player = { path = "../ruststream-player" }
 ruststream-plugins = { path = "../ruststream-plugins" }
 ruststream-storage = { path = "../ruststream-storage" }
+ruststream-subtitles = { path = "../ruststream-subtitles" }
+ruststream-sync = { path = "../ruststream-sync" }
+rfd = "0.15"
 slint = "1.9"
 tokio.workspace = true
+webbrowser = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+wry = { version = "0.58", default-features = false }
 
 [build-dependencies]
 slint-build = "1.9"

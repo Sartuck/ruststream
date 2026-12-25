@@ -1,4 +1,5 @@
 import { Theme, Press } from "widgets.slint";
+import { Tr } from "ext.slint";
 
 export struct EpisodeRow {
     title: string,
@@ -9,6 +10,7 @@ export struct EpisodeRow {
     poster: image,
     large: bool, // has a still or a description
     upcoming: bool,
+    filler: bool,
     progress: float, // 1 = watched
     data: string,
     filename: string,
@@ -30,7 +32,7 @@ export component SelectButton inherits Rectangle {
         padding-right: 8px;
         spacing: 4px;
         Text {
-            text: label;
+            text: Tr.s(label);
             color: Theme.text;
             font-size: 14px;
             font-weight: 600;
@@ -86,6 +88,7 @@ export component EpisodeCard inherits Rectangle {
     in property <EpisodeRow> ep;
     callback play();
     callback download();
+    callback menu();
 
     property <bool> expanded: false;
 
@@ -97,6 +100,7 @@ export component EpisodeCard inherits Rectangle {
         name: "Play " + ep.title + (ep.progress >= 1 ? ", watched" : (ep.progress > 0 ? ", " + Math.round(ep.progress * 100) + "% watched" : ""));
         ring-radius: 10px;
         clicked => { root.play(); }
+        menu => { root.menu(); }
     }
 
     VerticalLayout {
@@ -176,9 +180,15 @@ export component EpisodeCard inherits Rectangle {
                         progress: ep.progress;
                     }
                 }
-                if ep.rating != "" || ep.runtime != "" : HorizontalLayout {
+                if ep.rating != "" || ep.runtime != "" || ep.filler : HorizontalLayout {
                     alignment: start;
                     spacing: 10px;
+                    if ep.filler : Text {
+                        text: "Filler";
+                        color: Theme.ongoing;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
                     if ep.rating != "" : Text {
                         text: ep.rating;
                         color: Theme.muted;
@@ -200,21 +210,26 @@ export component EpisodeCard inherits Rectangle {
             VerticalLayout {
                 horizontal-stretch: 0;
                 alignment: center;
-                Rectangle {
-                    width: 50px;
-                    height: 50px;
-                    border-radius: 25px;
-                    background: dl-ta.pressed ? Theme.pressed : (dl-ta.has-hover ? Theme.selected : transparent);
-                    Image {
-                        source: @image-url("icons/ic_baseline_download_24.svg");
-                        width: 24px;
-                        height: 24px;
-                        colorize: Theme.text;
-                    }
-                    dl-ta := Press {
-                        name: "Download " + ep.title;
-                        ring-radius: 25px;
-                        clicked => { root.download(); }
+                HorizontalLayout {
+                    for b[i] in [
+                        { name: "Download ", icon: @image-url("icons/ic_baseline_download_24.svg") },
+                        { name: "More actions for ", icon: @image-url("icons/ic_baseline_more_vert_24.svg") },
+                    ] : Rectangle {
+                        width: 46px;
+                        height: 50px;
+                        border-radius: 23px;
+                        background: b-ta.pressed ? Theme.pressed : (b-ta.has-hover ? Theme.selected : transparent);
+                        Image {
+                            source: b.icon;
+                            width: 24px;
+                            height: 24px;
+                            colorize: Theme.text;
+                        }
+                        b-ta := Press {
+                            name: b.name + ep.title;
+                            ring-radius: 23px;
+                            clicked => { if i == 0 { root.download(); } else { root.menu(); } }
+                        }
                     }
                 }
             }

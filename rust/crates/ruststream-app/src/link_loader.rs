@@ -122,11 +122,13 @@ pub fn rank_links(
     mut links: Vec<ExtractorLink>,
     errored_urls: &HashSet<String>,
     preferred_quality: u32,
+    source_priority: &HashMap<String, i32>,
 ) -> Vec<ExtractorLink> {
+    let priority = |l: &ExtractorLink| source_priority.get(&l.source).copied().unwrap_or(0);
     links.sort_by(|a, b| {
         let a_err = errored_urls.contains(&a.url);
         let b_err = errored_urls.contains(&b.url);
-        a_err.cmp(&b_err).then_with(|| {
+        a_err.cmp(&b_err).then_with(|| priority(b).cmp(&priority(a))).then_with(|| {
             let qa = if a.quality == 0 { 400 } else { a.quality };
             let qb = if b.quality == 0 { 400 } else { b.quality };
             if preferred_quality > 0 {
@@ -329,7 +331,7 @@ mod tests {
         let l3 = ExtractorLink::new("C", "720p", "https://c/720.mp4", false);
         let mut errored = HashSet::new();
         errored.insert(l2.url.clone());
-        let ranked = rank_links(vec![l1, l2, l3], &errored, 0);
+        let ranked = rank_links(vec![l1, l2, l3], &errored, 0, &HashMap::new());
         assert_eq!(ranked[0].url, "https://c/720.mp4");
         assert_eq!(ranked[1].url, "https://a/480.mp4");
         assert_eq!(ranked[2].url, "https://b/1080.mp4");

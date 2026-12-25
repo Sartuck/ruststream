@@ -1,0 +1,365 @@
+Home|Inicio|Accueil|Start|Início
+Search|Buscar|Rechercher|Suche|Buscar
+Library|Biblioteca|Bibliothèque|Bibliothek|Biblioteca
+Downloads|Descargas|Téléchargements|Downloads|Downloads
+Settings|Ajustes|Paramètres|Einstellungen|Configurações
+General|General|Général|Allgemein|Geral
+Player|Reproductor|Lecteur|Player|Reprodutor
+Providers|Proveedores|Fournisseurs|Anbieter|Provedores
+Appearance|Apariencia|Apparence|Darstellung|Aparência
+Backup|Copia de seguridad|Sauvegarde|Sicherung|Backup
+Account|Cuenta|Compte|Konto|Conta
+Extensions|Extensiones|Extensions|Erweiterungen|Extensões
+Switch profile|Cambiar de perfil|Changer de profil|Profil wechseln|Trocar de perfil
+Network|Red|Réseau|Netzwerk|Rede
+DNS over HTTPS|DNS sobre HTTPS|DNS sur HTTPS|DNS über HTTPS|DNS sobre HTTPS
+Encrypted DNS for provider requests. Applies after a restart.|DNS cifrado para las peticiones a proveedores. Se aplica al reiniciar.|DNS chiffré pour les requêtes aux fournisseurs. Appliqué après un redémarrage.|Verschlüsseltes DNS für Anbieteranfragen. Gilt nach einem Neustart.|DNS criptografado para os pedidos aos provedores. Vale após reiniciar.
+Encrypted DNS for provider requests|DNS cifrado para las peticiones a proveedores|DNS chiffré pour les requêtes aux fournisseurs|Verschlüsseltes DNS für Anbieteranfragen|DNS criptografado para os pedidos aos provedores
+Storage|Almacenamiento|Stockage|Speicher|Armazenamento
+Database|Base de datos|Base de données|Datenbank|Banco de dados
+Ready|Lista|Prête|Bereit|Pronto
+Defaults|Valores predeterminados|Valeurs par défaut|Standardwerte|Padrões
+Default resize mode|Ajuste de imagen predeterminado|Mode d'affichage par défaut|Standard-Bildanpassung|Ajuste de imagem padrão
+How video fits the window|Cómo se ajusta el vídeo a la ventana|Comment la vidéo remplit la fenêtre|Wie das Video ins Fenster passt|Como o vídeo se ajusta à janela
+Fit|Ajustar|Ajuster|Einpassen|Ajustar
+Fill|Rellenar|Remplir|Füllen|Preencher
+Zoom|Zoom|Zoom|Zoom|Zoom
+Off|Desactivado|Désactivé|Aus|Desativado
+Default playback speed|Velocidad predeterminada|Vitesse de lecture par défaut|Standardgeschwindigkeit|Velocidade padrão
+Subtitles|Subtítulos|Sous-titres|Untertitel|Legendas
+Subtitle size|Tamaño de subtítulos|Taille des sous-titres|Untertitelgröße|Tamanho das legendas
+Font size of subtitles in the player|Tamaño de letra de los subtítulos en el reproductor|Taille de police des sous-titres dans le lecteur|Schriftgröße der Untertitel im Player|Tamanho da fonte das legendas no reprodutor
+Player features|Funciones del reproductor|Fonctions du lecteur|Player-Funktionen|Recursos do reprodutor
+Autoplay next episode|Reproducir el siguiente episodio|Lecture auto de l'épisode suivant|Nächste Folge automatisch abspielen|Reproduzir o próximo episódio
+Start the next episode when the current one ends|Empieza el siguiente episodio cuando termina el actual|Lance l'épisode suivant à la fin de l'épisode en cours|Startet die nächste Folge, wenn die aktuelle endet|Inicia o próximo episódio quando o atual termina
+Hardware decoding|Decodificación por hardware|Décodage matériel|Hardware-Dekodierung|Decodificação por hardware
+Decode video on the GPU, with software fallback|Decodifica el vídeo en la GPU; si no puede, por software|Décode la vidéo sur le GPU, sinon par logiciel|Dekodiert Video auf der GPU, sonst per Software|Decodifica o vídeo na GPU; se falhar, por software
+Playback engine|Motor de reproducción|Moteur de lecture|Wiedergabe-Engine|Motor de reprodução
+Gestures|Gestos|Gestes|Gesten|Gestos
+Swipe gestures|Gestos de deslizamiento|Gestes de balayage|Wischgesten|Gestos de deslizar
+Swipe sideways to seek, or up and down to change volume or brightness|Desliza a los lados para avanzar, o arriba y abajo para el volumen o el brillo|Balayez sur le côté pour avancer, ou de haut en bas pour le volume ou la luminosité|Seitlich wischen zum Spulen, auf und ab für Lautstärke oder Helligkeit|Deslize para os lados para avançar, ou para cima e para baixo para volume ou brilho
+Double-tap to seek|Doble toque para avanzar|Double appui pour avancer|Doppeltippen zum Spulen|Toque duplo para avançar
+Double-tap the left or right side to seek backward or forward|Toca dos veces a la izquierda o a la derecha para retroceder o avanzar|Double appui à gauche ou à droite pour reculer ou avancer|Links oder rechts doppeltippen, um zurück- oder vorzuspulen|Toque duas vezes à esquerda ou à direita para voltar ou avançar
+Seek amount|Salto|Durée du saut|Sprungweite|Tamanho do salto
+Used by double-tap, the seek buttons and the arrow keys|Para el doble toque, los botones de salto y las flechas|Pour le double appui, les boutons et les flèches|Für Doppeltippen, Spultasten und Pfeiltasten|Usado no toque duplo, nos botões e nas setas
+# seconds|# segundos|# secondes|# Sekunden|# segundos
+No providers loaded|No hay proveedores|Aucun fournisseur chargé|Keine Anbieter geladen|Nenhum provedor carregado
+Add a repository under Extensions to install some.|Añade un repositorio en Extensiones para instalar alguno.|Ajoutez un dépôt dans Extensions pour en installer.|Füge unter Erweiterungen ein Repository hinzu, um welche zu installieren.|Adicione um repositório em Extensões para instalar alguns.
+Installed providers|Proveedores instalados|Fournisseurs installés|Installierte Anbieter|Provedores instalados
+Uninstall|Desinstalar|Désinstaller|Deinstallieren|Desinstalar
+Looks|Aspecto|Aspect|Aussehen|Visual
+App theme|Tema|Thème|App-Design|Tema
+Primary color|Color principal|Couleur principale|Hauptfarbe|Cor principal
+Dark|Oscuro|Sombre|Dunkel|Escuro
+Light|Claro|Clair|Hell|Claro
+Gray|Gris|Gris|Grau|Cinza
+System|Sistema|Système|System|Sistema
+Blue|Azul|Bleu|Blau|Azul
+Yellow|Amarillo|Jaune|Gelb|Amarelo
+Pink|Rosa|Rose|Rosa|Rosa
+Orange|Naranja|Orange|Orange|Laranja
+Green|Verde|Vert|Grün|Verde
+Purple|Morado|Violet|Lila|Roxo
+Red|Rojo|Rouge|Rot|Vermelho
+White|Blanco|Blanc|Weiß|Branco
+Black|Negro|Noir|Schwarz|Preto
+Cyan|Cian|Cyan|Cyan|Ciano
+App layout|Diseño de la app|Disposition de l'app|App-Layout|Layout do app
+Desktop|Escritorio|Bureau|Desktop|Desktop
+Back up data|Guardar una copia|Sauvegarder les données|Daten sichern|Fazer backup
+Save your library and settings to a file|Guarda la biblioteca y los ajustes en un archivo|Enregistre la bibliothèque et les paramètres dans un fichier|Speichert Bibliothek und Einstellungen in einer Datei|Salva a biblioteca e as configurações em um arquivo
+Restore data from backup|Restaurar una copia|Restaurer une sauvegarde|Sicherung wiederherstellen|Restaurar um backup
+Load a backup file|Carga un archivo de copia|Charge un fichier de sauvegarde|Lädt eine Sicherungsdatei|Carrega um arquivo de backup
+Actions|Acciones|Actions|Aktionen|Ações
+Redo setup process|Repetir la configuración inicial|Refaire la configuration|Einrichtung wiederholen|Refazer a configuração inicial
+Choose your theme and defaults again|Elige de nuevo el tema y los valores|Choisissez à nouveau le thème et les réglages|Design und Standardwerte neu wählen|Escolha de novo o tema e os padrões
+Profiles|Perfiles|Profils|Profile|Perfis
+Local profile|Perfil local|Profil local|Lokales Profil|Perfil local
+Each profile has its own watch history and library|Cada perfil tiene su historial y su biblioteca|Chaque profil a son historique et sa bibliothèque|Jedes Profil hat eigenen Verlauf und eigene Bibliothek|Cada perfil tem seu histórico e sua biblioteca
+Repositories|Repositorios|Dépôts|Repositorys|Repositórios
+Adding...|Añadiendo...|Ajout...|Wird hinzugefügt...|Adicionando...
+Add repository|Añadir repositorio|Ajouter un dépôt|Repository hinzufügen|Adicionar repositório
+Refreshing...|Actualizando...|Actualisation...|Wird aktualisiert...|Atualizando...
+Refresh|Actualizar|Actualiser|Aktualisieren|Atualizar
+Remove|Quitar|Retirer|Entfernen|Remover
+Install|Instalar|Installer|Installieren|Instalar
+Back|Atrás|Retour|Zurück|Voltar
+No synopsis available.|Sin sinopsis.|Aucun synopsis.|Keine Beschreibung verfügbar.|Sem sinopse.
+Add to library|Añadir a la biblioteca|Ajouter à la bibliothèque|Zur Bibliothek hinzufügen|Adicionar à biblioteca
+Favorited|En favoritos|En favori|Favorisiert|Nos favoritos
+Favorite|Favorito|Favori|Favorit|Favorito
+More|Más|Plus|Mehr|Mais
+No Episodes found|No hay episodios|Aucun épisode trouvé|Keine Folgen gefunden|Nenhum episódio encontrado
+Season|Temporada|Saison|Staffel|Temporada
+Season #|Temporada #|Saison #|Staffel #|Temporada #
+Episodes|Episodios|Épisodes|Folgen|Episódios
+Version|Versión|Version|Version|Versão
+Sort by|Ordenar por|Trier par|Sortieren nach|Ordenar por
+Recommended|Recomendado|Recommandations|Empfohlen|Recomendados
+Continue watching|Seguir viendo|Reprendre la lecture|Weiterschauen|Continuar assistindo
+Install an extension or select a provider to load your home feed.|Instala una extensión o elige un proveedor para ver el inicio.|Installez une extension ou choisissez un fournisseur pour remplir l'accueil.|Installiere eine Erweiterung oder wähle einen Anbieter für die Startseite.|Instale uma extensão ou escolha um provedor para carregar o início.
+Watch now|Ver ahora|Regarder|Jetzt ansehen|Assistir agora
+Random|Al azar|Au hasard|Zufällig|Aleatório
+Choose provider|Elegir proveedor|Choisir un fournisseur|Anbieter wählen|Escolher provedor
+Provider|Proveedor|Fournisseur|Anbieter|Provedor
+Load more|Cargar más|Voir plus|Mehr laden|Carregar mais
+All|Todo|Tout|Alle|Tudo
+Movies|Películas|Films|Filme|Filmes
+TV Shows|Series|Séries|Serien|Séries
+TV shows|Series|Séries|Serien|Séries
+Anime|Anime|Anime|Anime|Anime
+Anime movies|Películas de anime|Films d'animation japonais|Anime-Filme|Filmes de anime
+Asian Drama|Drama asiático|Drama asiatique|Asiatische Dramen|Drama asiático
+Asian drama|Drama asiático|Drama asiatique|Asiatische Dramen|Drama asiático
+Documentaries|Documentales|Documentaires|Dokumentationen|Documentários
+Cartoons|Dibujos animados|Dessins animés|Zeichentrick|Desenhos
+Live|En directo|En direct|Live|Ao vivo
+Audiobooks|Audiolibros|Livres audio|Hörbücher|Audiolivros
+Other|Otros|Autres|Andere|Outros
+Search movies, series, anime...|Busca películas, series, anime...|Rechercher films, séries, anime...|Filme, Serien, Anime suchen...|Busque filmes, séries, anime...
+Searching...|Buscando...|Recherche...|Suche läuft...|Buscando...
+Nothing found|Sin resultados|Aucun résultat|Nichts gefunden|Nada encontrado
+Find something to watch|Encuentra algo que ver|Trouvez quelque chose à regarder|Finde etwas zum Anschauen|Encontre algo para assistir
+Try another title, or check the filters in Settings.|Prueba otro título o revisa los filtros en Ajustes.|Essayez un autre titre ou vérifiez les filtres dans Paramètres.|Versuche einen anderen Titel oder prüfe die Filter in den Einstellungen.|Tente outro título ou confira os filtros em Configurações.
+Type a title to search across all active providers.|Escribe un título para buscar en todos los proveedores activos.|Tapez un titre pour chercher chez tous les fournisseurs actifs.|Gib einen Titel ein, um alle aktiven Anbieter zu durchsuchen.|Digite um título para buscar em todos os provedores ativos.
+Recent searches|Búsquedas recientes|Recherches récentes|Letzte Suchen|Buscas recentes
+Clear search history|Borrar el historial de búsqueda|Effacer l'historique de recherche|Suchverlauf löschen|Limpar o histórico de busca
+Search the library|Buscar en la biblioteca|Rechercher dans la bibliothèque|Bibliothek durchsuchen|Buscar na biblioteca
+Loading the list...|Cargando la lista...|Chargement de la liste...|Liste wird geladen...|Carregando a lista...
+Nothing here yet|Aún no hay nada|Rien pour l'instant|Noch nichts hier|Nada por aqui ainda
+Titles you add to your library appear here.|Aquí aparecen los títulos que añadas a tu biblioteca.|Les titres ajoutés à votre bibliothèque apparaissent ici.|Titel aus deiner Bibliothek erscheinen hier.|Os títulos que você adicionar à biblioteca aparecem aqui.
+Watching|Viendo|En cours|Schaue ich|Assistindo
+Completed|Completado|Terminé|Abgeschlossen|Concluído
+On hold|En pausa|En pause|Pausiert|Em espera
+Dropped|Abandonado|Abandonné|Abgebrochen|Abandonado
+Plan to watch|Pendiente|À voir|Geplant|Planejo assistir
+Favorites|Favoritos|Favoris|Favoriten|Favoritos
+Subscriptions|Suscripciones|Abonnements|Abos|Inscrições
+Recently updated|Actualizado recientemente|Mis à jour récemment|Zuletzt aktualisiert|Atualizados recentemente
+Name A to Z|Nombre de la A a la Z|Nom de A à Z|Name A bis Z|Nome de A a Z
+Name Z to A|Nombre de la Z a la A|Nom de Z à A|Name Z bis A|Nome de Z a A
+Open address|Abrir dirección|Ouvrir une adresse|Adresse öffnen|Abrir endereço
+Open video file|Abrir archivo de vídeo|Ouvrir un fichier vidéo|Videodatei öffnen|Abrir arquivo de vídeo
+Show folder|Mostrar carpeta|Afficher le dossier|Ordner anzeigen|Mostrar pasta
+No downloads|No hay descargas|Aucun téléchargement|Keine Downloads|Nenhum download
+Use Download on a title's page to save it here.|Usa Descargar en la página de un título para guardarlo aquí.|Utilisez Télécharger sur la page d'un titre pour l'enregistrer ici.|Nutze Herunterladen auf der Seite eines Titels, um ihn hier zu speichern.|Use Baixar na página de um título para salvá-lo aqui.
+Welcome to RustStream|Te damos la bienvenida a RustStream|Bienvenue dans RustStream|Willkommen bei RustStream|Boas-vindas ao RustStream
+Choose your theme and defaults. You can add extension repositories anytime in Settings.|Elige el tema y los valores. Puedes añadir repositorios de extensiones en Ajustes cuando quieras.|Choisissez le thème et les réglages. Vous pourrez ajouter des dépôts d'extensions à tout moment dans Paramètres.|Wähle Design und Standardwerte. Erweiterungs-Repositorys kannst du jederzeit in den Einstellungen hinzufügen.|Escolha o tema e os padrões. Você pode adicionar repositórios de extensões quando quiser em Configurações.
+Get started|Empezar|Commencer|Loslegen|Começar
+Loading links...|Cargando enlaces...|Chargement des liens...|Links werden geladen...|Carregando links...
+Cancel|Cancelar|Annuler|Abbrechen|Cancelar
+Close|Cerrar|Fermer|Schließen|Fechar
+Done|Listo|Terminé|Fertig|Pronto
+Copy|Copiar|Copier|Kopieren|Copiar
+Delete|Eliminar|Supprimer|Löschen|Excluir
+Pause|Pausar|Pause|Pause|Pausar
+Play|Reproducir|Lire|Abspielen|Reproduzir
+Resume|Continuar|Reprendre|Fortsetzen|Continuar
+Resume episode #|Continuar el episodio #|Reprendre l'épisode #|Folge # fortsetzen|Continuar o episódio #
+Full size|Tamaño completo|Taille normale|Volle Größe|Tamanho normal
+Mute|Silenciar|Couper le son|Stumm|Silenciar
+Unmute|Activar el sonido|Rétablir le son|Ton an|Ativar o som
+Full screen|Pantalla completa|Plein écran|Vollbild|Tela cheia
+Exit full screen|Salir de pantalla completa|Quitter le plein écran|Vollbild beenden|Sair da tela cheia
+Source|Fuente|Source|Quelle|Fonte
+Tracks|Pistas|Pistes|Spuren|Faixas
+Subtitle delay|Retraso de subtítulos|Décalage des sous-titres|Untertitelverzögerung|Atraso das legendas
+Audio compressor|Compresor de audio|Compresseur audio|Audiokompressor|Compressor de áudio
+Skip OP|Saltar OP|Passer l'OP|OP überspringen|Pular OP
+Skip Opening|Saltar la apertura|Passer l'opening|Opening überspringen|Pular abertura
+Skip Ending|Saltar el final|Passer l'ending|Ending überspringen|Pular encerramento
+Skip Recap|Saltar el resumen|Passer le résumé|Rückblick überspringen|Pular recapitulação
+Next episode|Siguiente episodio|Épisode suivant|Nächste Folge|Próximo episódio
+Playback speed|Velocidad de reproducción|Vitesse de lecture|Wiedergabegeschwindigkeit|Velocidade de reprodução
+Pick a source|Elige una fuente|Choisissez une source|Quelle wählen|Escolha uma fonte
+No sources available|No hay fuentes|Aucune source disponible|Keine Quellen verfügbar|Nenhuma fonte disponível
+Pick a subtitle|Elige un subtítulo|Choisissez un sous-titre|Untertitel wählen|Escolha uma legenda
+No Subtitles|Sin subtítulos|Sans sous-titres|Keine Untertitel|Sem legendas
+Video tracks|Pistas de vídeo|Pistes vidéo|Videospuren|Faixas de vídeo
+Audio tracks|Pistas de audio|Pistes audio|Audiospuren|Faixas de áudio
+Apply|Aplicar|Appliquer|Anwenden|Aplicar
+Reset|Restablecer|Réinitialiser|Zurücksetzen|Redefinir
+Content|Contenido|Contenu|Inhalte|Conteúdo
+Preferred media|Contenido preferido|Contenu préféré|Bevorzugte Medien|Mídia preferida
+Hides other kinds of titles and providers in search|Oculta otros tipos de títulos y proveedores al buscar|Masque les autres types de titres et de fournisseurs dans la recherche|Blendet andere Arten von Titeln und Anbietern in der Suche aus|Oculta outros tipos de títulos e provedores na busca
+Provider languages|Idiomas de los proveedores|Langues des fournisseurs|Anbietersprachen|Idiomas dos provedores
+Search only providers in these languages|Busca solo en proveedores en estos idiomas|Cherche seulement chez les fournisseurs dans ces langues|Sucht nur bei Anbietern in diesen Sprachen|Busca só em provedores nestes idiomas
+Hide qualities in search|Ocultar calidades al buscar|Masquer des qualités dans la recherche|Qualitäten in der Suche ausblenden|Ocultar qualidades na busca
+Hide these qualities|Ocultar estas calidades|Masquer ces qualités|Diese Qualitäten ausblenden|Ocultar estas qualidades
+Leaves out results marked with them|Descarta los resultados marcados con ellas|Écarte les résultats qui les portent|Lässt so markierte Ergebnisse weg|Deixa de fora os resultados marcados com elas
+None|Ninguna|Aucune|Keine|Nenhuma
+Show subbed anime|Mostrar anime subtitulado|Afficher les anime sous-titrés|Anime mit Untertiteln zeigen|Mostrar anime legendado
+Show dubbed anime|Mostrar anime doblado|Afficher les anime doublés|Synchronisierte Anime zeigen|Mostrar anime dublado
+Show adult content|Mostrar contenido para adultos|Afficher le contenu pour adultes|Inhalte für Erwachsene zeigen|Mostrar conteúdo adulto
+Includes providers and results marked as adult|Incluye proveedores y resultados marcados para adultos|Inclut les fournisseurs et résultats réservés aux adultes|Schließt entsprechend markierte Anbieter und Ergebnisse ein|Inclui provedores e resultados marcados como adultos
+Download folder|Carpeta de descargas|Dossier de téléchargement|Download-Ordner|Pasta de downloads
+In the app's data folder|En la carpeta de datos de la app|Dans le dossier de données de l'app|Im Datenordner der App|Na pasta de dados do app
+Parallel downloads|Descargas simultáneas|Téléchargements simultanés|Gleichzeitige Downloads|Downloads simultâneos
+How many files download at the same time|Cuántos archivos se descargan a la vez|Nombre de fichiers téléchargés en même temps|Wie viele Dateien gleichzeitig laden|Quantos arquivos são baixados ao mesmo tempo
+Network and torrents|Red y torrents|Réseau et torrents|Netzwerk und Torrents|Rede e torrents
+Fetch GitHub files through jsDelivr|Obtener archivos de GitHub por jsDelivr|Récupérer les fichiers GitHub via jsDelivr|GitHub-Dateien über jsDelivr laden|Obter arquivos do GitHub pelo jsDelivr
+For networks that block GitHub. Applies after a restart.|Para redes que bloquean GitHub. Se aplica al reiniciar.|Pour les réseaux qui bloquent GitHub. Appliqué après un redémarrage.|Für Netzwerke, die GitHub sperren. Gilt nach einem Neustart.|Para redes que bloqueiam o GitHub. Vale após reiniciar.
+Play and download torrents|Reproducir y descargar torrents|Lire et télécharger des torrents|Torrents abspielen und herunterladen|Reproduzir e baixar torrents
+Other people can see your IP address, and parts of the video are uploaded to them while you watch or download it|Otras personas pueden ver tu dirección IP, y se les envían partes del vídeo mientras lo ves o descargas|D'autres personnes peuvent voir votre adresse IP, et des parties de la vidéo leur sont envoyées pendant la lecture ou le téléchargement|Andere können deine IP-Adresse sehen, und Teile des Videos werden an sie hochgeladen, während du es ansiehst oder herunterlädst|Outras pessoas podem ver seu endereço IP, e partes do vídeo são enviadas a elas enquanto você assiste ou baixa
+Ask before closing|Preguntar antes de cerrar|Demander avant de fermer|Vor dem Schließen fragen|Perguntar antes de fechar
+Check for updates at start|Buscar actualizaciones al iniciar|Vérifier les mises à jour au démarrage|Beim Start nach Updates suchen|Buscar atualizações ao iniciar
+Include test versions|Incluir versiones de prueba|Inclure les versions de test|Testversionen einschließen|Incluir versões de teste
+Check for updates now|Buscar actualizaciones ahora|Vérifier maintenant|Jetzt nach Updates suchen|Buscar atualizações agora
+Show log|Mostrar el registro|Afficher le journal|Protokoll anzeigen|Mostrar registro
+Errors since the app was started|Errores desde que se abrió la app|Erreurs depuis le démarrage|Fehler seit dem Start der App|Erros desde que o app foi aberto
+Legal notice|Aviso legal|Mentions légales|Rechtlicher Hinweis|Aviso legal
+Project page|Página del proyecto|Page du projet|Projektseite|Página do projeto
+Subtitle style|Estilo de subtítulos|Style des sous-titres|Untertitelstil|Estilo das legendas
+Font|Fuente|Police|Schriftart|Fonte
+Text color|Color del texto|Couleur du texte|Textfarbe|Cor do texto
+Outline color|Color del borde|Couleur du contour|Konturfarbe|Cor do contorno
+Outline width|Grosor del borde|Épaisseur du contour|Konturbreite|Largura do contorno
+Shadow|Sombra|Ombre|Schatten|Sombra
+Background|Fondo|Arrière-plan|Hintergrund|Fundo
+Distance from the bottom|Distancia desde abajo|Distance du bas|Abstand vom unteren Rand|Distância da parte inferior
+Bold|Negrita|Gras|Fett|Negrito
+Italic|Cursiva|Italique|Kursiv|Itálico
+Remove sound descriptions|Quitar descripciones de sonido|Retirer les descriptions sonores|Geräuschbeschreibungen entfernen|Remover descrições de som
+Languages and sources|Idiomas y fuentes|Langues et sources|Sprachen und Quellen|Idiomas e fontes
+Preferred subtitle language|Idioma de subtítulos preferido|Langue de sous-titres préférée|Bevorzugte Untertitelsprache|Idioma preferido das legendas
+Also downloaded with a video|También se descarga con el vídeo|Aussi téléchargée avec la vidéo|Wird auch mit einem Video heruntergeladen|Também baixada com o vídeo
+Preferred audio language|Idioma de audio preferido|Langue audio préférée|Bevorzugte Audiosprache|Idioma preferido do áudio
+Preferred quality|Calidad preferida|Qualité préférée|Bevorzugte Qualität|Qualidade preferida
+Best available|La mejor disponible|La meilleure disponible|Beste verfügbare|A melhor disponível
+The closest source plays first|Se reproduce primero la fuente más parecida|La source la plus proche est lue en premier|Die nächstliegende Quelle wird zuerst abgespielt|A fonte mais próxima toca primeiro
+Source priority|Prioridad de fuentes|Priorité des sources|Quellenpriorität|Prioridade das fontes
+Which sources to try first|Qué fuentes probar primero|Quelles sources essayer en premier|Welche Quellen zuerst versucht werden|Quais fontes tentar primeiro
+External player|Reproductor externo|Lecteur externe|Externer Player|Reprodutor externo
+Off: videos open in RustStream|Desactivado: los vídeos se abren en RustStream|Désactivé : les vidéos s'ouvrent dans RustStream|Aus: Videos öffnen sich in RustStream|Desativado: os vídeos abrem no RustStream
+Subtitle search|Búsqueda de subtítulos|Recherche de sous-titres|Untertitelsuche|Busca de legendas
+Needs a free API key from your own account there|Necesita una clave API gratuita de tu cuenta en ese sitio|Nécessite une clé API gratuite de votre compte sur ce site|Braucht einen kostenlosen API-Schlüssel aus deinem dortigen Konto|Precisa de uma chave de API gratuita da sua conta nesse site
+Add key|Añadir clave|Ajouter une clé|Schlüssel hinzufügen|Adicionar chave
+Key saved|Clave guardada|Clé enregistrée|Schlüssel gespeichert|Chave salva
+Buffering|Búfer|Mise en mémoire tampon|Pufferung|Buffer
+Buffer size|Tamaño del búfer|Taille du tampon|Puffergröße|Tamanho do buffer
+Buffer length|Duración del búfer|Durée du tampon|Pufferlänge|Duração do buffer
+Buffer on disk|Búfer en disco|Tampon sur disque|Puffer auf Festplatte|Buffer em disco
+Saves memory; the file is deleted when the video closes|Ahorra memoria; el archivo se borra al cerrar el vídeo|Économise la mémoire ; le fichier est supprimé à la fermeture de la vidéo|Spart Arbeitsspeicher; die Datei wird beim Schließen des Videos gelöscht|Economiza memória; o arquivo é apagado ao fechar o vídeo
+Skipping and screen|Saltos y pantalla|Sauts et écran|Überspringen und Anzeige|Pular e tela
+Look up openings and endings|Buscar aperturas y finales|Chercher les openings et endings|Openings und Endings nachschlagen|Procurar aberturas e encerramentos
+Asks AniSkip or TheIntroDB for the episode you play|Consulta AniSkip o TheIntroDB sobre el episodio que ves|Interroge AniSkip ou TheIntroDB pour l'épisode lu|Fragt AniSkip oder TheIntroDB nach der abgespielten Folge|Consulta o AniSkip ou o TheIntroDB sobre o episódio que você assiste
+Skip them automatically|Saltarlos automáticamente|Les passer automatiquement|Automatisch überspringen|Pular automaticamente
+Preview pictures on the seek bar|Vista previa en la barra de progreso|Aperçus sur la barre de lecture|Vorschaubilder auf der Suchleiste|Prévia na barra de progresso
+Opens the video a second time while you point at the bar|Abre el vídeo por segunda vez mientras señalas la barra|Ouvre la vidéo une seconde fois quand vous survolez la barre|Öffnet das Video ein zweites Mal, während du auf die Leiste zeigst|Abre o vídeo uma segunda vez enquanto você aponta para a barra
+Double-click the middle to pause|Doble clic en el centro para pausar|Double-clic au centre pour mettre en pause|Doppelklick in die Mitte pausiert|Clique duplo no meio para pausar
+Show the title|Mostrar el título|Afficher le titre|Titel anzeigen|Mostrar o título
+Show resolution and codec|Mostrar resolución y códec|Afficher la résolution et le codec|Auflösung und Codec anzeigen|Mostrar resolução e codec
+Show names on the player buttons|Mostrar nombres en los botones del reproductor|Afficher les noms sur les boutons du lecteur|Namen auf den Player-Tasten anzeigen|Mostrar nomes nos botões do reprodutor
+Tools|Herramientas|Outils|Werkzeuge|Ferramentas
+Test providers|Probar proveedores|Tester les fournisseurs|Anbieter testen|Testar provedores
+Tries a search, a title and its links on each|Prueba una búsqueda, un título y sus enlaces en cada uno|Essaie une recherche, un titre et ses liens sur chacun|Testet bei jedem eine Suche, einen Titel und dessen Links|Testa uma busca, um título e seus links em cada um
+Site clones|Clones de sitios|Clones de sites|Website-Klone|Clones de sites
+Add a site clone|Añadir un clon de sitio|Ajouter un clone de site|Website-Klon hinzufügen|Adicionar um clone de site
+Uses a provider on another address, for a mirror or a site that moved|Usa un proveedor en otra dirección, para un espejo o un sitio que se mudó|Utilise un fournisseur à une autre adresse, pour un miroir ou un site déplacé|Nutzt einen Anbieter unter anderer Adresse, etwa für einen Spiegel oder eine umgezogene Website|Usa um provedor em outro endereço, para um espelho ou um site que mudou
+Posters|Carteles|Affiches|Poster|Pôsteres
+Poster size|Tamaño de los carteles|Taille des affiches|Postergröße|Tamanho dos pôsteres
+Small|Pequeño|Petite|Klein|Pequeno
+Medium|Mediano|Moyenne|Mittel|Médio
+Large|Grande|Grande|Groß|Grande
+Huge|Enorme|Très grande|Riesig|Enorme
+Names under posters|Nombres bajo los carteles|Noms sous les affiches|Namen unter den Postern|Nomes abaixo dos pôsteres
+Labels on posters|Etiquetas en los carteles|Étiquettes sur les affiches|Etiketten auf den Postern|Etiquetas nos pôsteres
+Title page and home|Página del título e inicio|Page du titre et accueil|Titelseite und Start|Página do título e início
+Show cast|Mostrar el reparto|Afficher la distribution|Besetzung anzeigen|Mostrar elenco
+Show trailers|Mostrar tráileres|Afficher les bandes-annonces|Trailer anzeigen|Mostrar trailers
+Mark filler episodes|Marcar episodios de relleno|Signaler les épisodes hors-série|Filler-Folgen markieren|Marcar episódios filler
+Random button|Botón al azar|Bouton aléatoire|Zufallstaste|Botão aleatório
+Opens a random title from the home page|Abre un título al azar del inicio|Ouvre un titre au hasard de l'accueil|Öffnet einen zufälligen Titel der Startseite|Abre um título aleatório do início
+Group results by provider|Agrupar resultados por proveedor|Grouper les résultats par fournisseur|Ergebnisse nach Anbieter gruppieren|Agrupar resultados por provedor
+Suggestions while typing|Sugerencias al escribir|Suggestions pendant la saisie|Vorschläge beim Tippen|Sugestões ao digitar
+Sends what you type to IMDb|Envía a IMDb lo que escribes|Envoie votre saisie à IMDb|Sendet deine Eingabe an IMDb|Envia ao IMDb o que você digita
+Remember searches|Recordar búsquedas|Mémoriser les recherches|Suchen merken|Lembrar buscas
+App language|Idioma de la app|Langue de l'app|App-Sprache|Idioma do app
+Names from providers and some messages stay in their own language|Los nombres de los proveedores y algunos mensajes no se traducen|Les noms des fournisseurs et certains messages ne sont pas traduits|Namen von Anbietern und einige Meldungen werden nicht übersetzt|Nomes de provedores e algumas mensagens não são traduzidos
+Automatic backup|Copia automática|Sauvegarde automatique|Automatische Sicherung|Backup automático
+Backup folder|Carpeta de copias|Dossier de sauvegarde|Sicherungsordner|Pasta de backup
+Never|Nunca|Jamais|Nie|Nunca
+Every # hours|Cada # horas|Toutes les # heures|Alle # Stunden|A cada # horas
+Every day|Cada día|Chaque jour|Jeden Tag|Todo dia
+Every week|Cada semana|Chaque semaine|Jede Woche|Toda semana
+This profile|Este perfil|Ce profil|Dieses Profil|Este perfil
+Add a profile|Añadir un perfil|Ajouter un profil|Profil hinzufügen|Adicionar um perfil
+Rename this profile|Cambiar el nombre de este perfil|Renommer ce profil|Dieses Profil umbenennen|Renomear este perfil
+PIN for this profile|PIN de este perfil|Code PIN de ce profil|PIN für dieses Profil|PIN deste perfil
+Keeps others out of the profile in this app. It does not encrypt anything.|Impide que otros entren en el perfil desde esta app. No cifra nada.|Empêche les autres d'ouvrir le profil dans cette app. Ne chiffre rien.|Hält andere in dieser App vom Profil fern. Es wird nichts verschlüsselt.|Impede que outros entrem no perfil neste app. Não criptografa nada.
+Delete this profile|Eliminar este perfil|Supprimer ce profil|Dieses Profil löschen|Excluir este perfil
+Deletes its library and history|Elimina su biblioteca y su historial|Supprime sa bibliothèque et son historique|Löscht seine Bibliothek und seinen Verlauf|Exclui sua biblioteca e seu histórico
+Delete its library and history for good|Eliminar su biblioteca y su historial para siempre|Supprimer définitivement sa bibliothèque et son historique|Bibliothek und Verlauf endgültig löschen|Excluir sua biblioteca e seu histórico para sempre
+Choose a profile at start|Elegir perfil al iniciar|Choisir un profil au démarrage|Beim Start ein Profil wählen|Escolher um perfil ao iniciar
+Who is watching?|¿Quién está viendo?|Qui regarde ?|Wer schaut?|Quem está assistindo?
+Trackers|Seguimiento|Suivi|Tracker|Rastreadores
+Sign in|Iniciar sesión|Se connecter|Anmelden|Entrar
+Signed in|Sesión iniciada|Connecté|Angemeldet|Conectado
+Sign out|Cerrar sesión|Se déconnecter|Abmelden|Sair
+Stay signed in|Seguir conectado|Rester connecté|Angemeldet bleiben|Continuar conectado
+Update progress|Actualizar el progreso|Mettre à jour la progression|Fortschritt aktualisieren|Atualizar o progresso
+Tells signed-in trackers when you finish an episode|Avisa a los servicios conectados cuando terminas un episodio|Informe les services connectés quand vous finissez un épisode|Meldet angemeldeten Trackern, wenn du eine Folge beendest|Avisa os rastreadores conectados quando você termina um episódio
+Automatic|Automático|Automatique|Automatisch|Automático
+Update plugins at start|Actualizar extensiones al iniciar|Mettre à jour les extensions au démarrage|Plugins beim Start aktualisieren|Atualizar plugins ao iniciar
+Offer new plugins at start|Ofrecer extensiones nuevas al iniciar|Proposer les nouvelles extensions au démarrage|Neue Plugins beim Start anbieten|Oferecer plugins novos ao iniciar
+Asks before installing each one|Pregunta antes de instalar cada una|Demande avant chaque installation|Fragt vor jeder Installation|Pergunta antes de instalar cada um
+Small window|Ventana pequeña|Petite fenêtre|Kleines Fenster|Janela pequena
+Search subtitles online...|Buscar subtítulos en línea...|Chercher des sous-titres en ligne...|Untertitel online suchen...|Buscar legendas online...
+Load a subtitle file...|Cargar un archivo de subtítulos...|Charger un fichier de sous-titres...|Untertiteldatei laden...|Carregar um arquivo de legendas...
+Play on a TV...|Reproducir en una TV...|Lire sur une TV...|Auf einem TV abspielen...|Reproduzir em uma TV...
+Open in an external player|Abrir en un reproductor externo|Ouvrir dans un lecteur externe|In externem Player öffnen|Abrir em um reprodutor externo
+Download this source|Descargar esta fuente|Télécharger cette source|Diese Quelle herunterladen|Baixar esta fonte
+Copy the video address|Copiar la dirección del vídeo|Copier l'adresse de la vidéo|Videoadresse kopieren|Copiar o endereço do vídeo
+Watch the trailer|Ver el tráiler|Voir la bande-annonce|Trailer ansehen|Ver o trailer
+Tell me about new episodes|Avisarme de episodios nuevos|M'avertir des nouveaux épisodes|Über neue Folgen informieren|Avisar sobre novos episódios
+Stop following new episodes|Dejar de seguir los episodios nuevos|Ne plus suivre les nouveaux épisodes|Neuen Folgen nicht mehr folgen|Parar de seguir novos episódios
+Search other providers|Buscar en otros proveedores|Chercher chez d'autres fournisseurs|Bei anderen Anbietern suchen|Buscar em outros provedores
+Open in browser|Abrir en el navegador|Ouvrir dans le navigateur|Im Browser öffnen|Abrir no navegador
+Copy address|Copiar la dirección|Copier l'adresse|Adresse kopieren|Copiar endereço
+Remove from library|Quitar de la biblioteca|Retirer de la bibliothèque|Aus der Bibliothek entfernen|Remover da biblioteca
+Remove from history|Quitar del historial|Retirer de l'historique|Aus dem Verlauf entfernen|Remover do histórico
+Play from a source...|Reproducir desde una fuente...|Lire depuis une source...|Aus einer Quelle abspielen...|Reproduzir de uma fonte...
+Play in an external player...|Reproducir en un reproductor externo...|Lire dans un lecteur externe...|In externem Player abspielen...|Reproduzir em um reprodutor externo...
+Download|Descargar|Télécharger|Herunterladen|Baixar
+Download from a source...|Descargar desde una fuente...|Télécharger depuis une source...|Aus einer Quelle herunterladen...|Baixar de uma fonte...
+Copy a link...|Copiar un enlace...|Copier un lien...|Link kopieren...|Copiar um link...
+Mark as watched|Marcar como visto|Marquer comme vu|Als gesehen markieren|Marcar como assistido
+Mark as not watched|Marcar como no visto|Marquer comme non vu|Als nicht gesehen markieren|Marcar como não assistido
+Mark everything up to here as watched|Marcar todo hasta aquí como visto|Marquer comme vu jusqu'ici|Alles bis hier als gesehen markieren|Marcar tudo até aqui como assistido
+Choose a source|Elige una fuente|Choisissez une source|Quelle wählen|Escolha uma fonte
+Close RustStream?|¿Cerrar RustStream?|Fermer RustStream ?|RustStream schließen?|Fechar o RustStream?
+Close RustStream? Downloads will pause.|¿Cerrar RustStream? Las descargas se pausarán.|Fermer RustStream ? Les téléchargements seront mis en pause.|RustStream schließen? Downloads werden pausiert.|Fechar o RustStream? Os downloads serão pausados.
+Stay|Quedarse|Rester|Bleiben|Ficar
+Restore this backup?|¿Restaurar esta copia?|Restaurer cette sauvegarde ?|Diese Sicherung wiederherstellen?|Restaurar este backup?
+Restore: replaces your library and settings|Restaurar: reemplaza tu biblioteca y tus ajustes|Restaurer : remplace votre bibliothèque et vos paramètres|Wiederherstellen: ersetzt Bibliothek und Einstellungen|Restaurar: substitui sua biblioteca e suas configurações
+Delete the file|Eliminar el archivo|Supprimer le fichier|Datei löschen|Excluir o arquivo
+Keep it|Conservarlo|Le garder|Behalten|Manter
+Copied|Copiado|Copié|Kopiert|Copiado
+Library Updated|Biblioteca actualizada|Bibliothèque mise à jour|Bibliothek aktualisiert|Biblioteca atualizada
+Added to favorites|Añadido a favoritos|Ajouté aux favoris|Zu Favoriten hinzugefügt|Adicionado aos favoritos
+Removed from favorites|Quitado de favoritos|Retiré des favoris|Aus Favoriten entfernt|Removido dos favoritos
+Download Started|Descarga iniciada|Téléchargement lancé|Download gestartet|Download iniciado
+Download Failed|Error en la descarga|Échec du téléchargement|Download fehlgeschlagen|Falha no download
+Error Loading Links|Error al cargar los enlaces|Erreur de chargement des liens|Fehler beim Laden der Links|Erro ao carregar os links
+No Links Found|No se encontraron enlaces|Aucun lien trouvé|Keine Links gefunden|Nenhum link encontrado
+Language|Idioma|Langue|Sprache|Idioma
+A link to a video, an HLS playlist or a torrent.|Un enlace a un vídeo, una lista HLS o un torrent.|Un lien vers une vidéo, une playlist HLS ou un torrent.|Ein Link zu einem Video, einer HLS-Playlist oder einem Torrent.|Um link para um vídeo, uma playlist HLS ou um torrent.
+Allow access in the browser, then paste the code it shows here.|Permite el acceso en el navegador y pega aquí el código que muestra.|Autorisez l'accès dans le navigateur, puis collez ici le code affiché.|Erlaube den Zugriff im Browser und füge den angezeigten Code hier ein.|Permita o acesso no navegador e cole aqui o código mostrado.
+At least 4 digits. Leave it empty to remove the PIN.|Al menos 4 dígitos. Déjalo vacío para quitar el PIN.|Au moins 4 chiffres. Laissez vide pour retirer le code PIN.|Mindestens 4 Ziffern. Leer lassen, um die PIN zu entfernen.|Pelo menos 4 dígitos. Deixe vazio para remover o PIN.
+Choose a program...|Elegir un programa...|Choisir un programme...|Programm wählen...|Escolher um programa...
+Use the built-in player|Usar el reproductor integrado|Utiliser le lecteur intégré|Eingebauten Player verwenden|Usar o reprodutor integrado
+Download the episodes on show|Descargar los episodios mostrados|Télécharger les épisodes affichés|Angezeigte Folgen herunterladen|Baixar os episódios exibidos
+Mark the episodes on show as watched|Marcar los episodios mostrados como vistos|Marquer les épisodes affichés comme vus|Angezeigte Folgen als gesehen markieren|Marcar os episódios exibidos como assistidos
+Mark the episodes on show as not watched|Marcar los episodios mostrados como no vistos|Marquer les épisodes affichés comme non vus|Angezeigte Folgen als nicht gesehen markieren|Marcar os episódios exibidos como não assistidos
+More for this video...|Más opciones de este vídeo...|Plus d'options pour cette vidéo...|Mehr zu diesem Video...|Mais opções deste vídeo...
+Episodes watched|Episodios vistos|Épisodes vus|Gesehene Folgen|Episódios assistidos
+Score|Puntuación|Note|Bewertung|Nota
+Later|Más tarde|Plus tard|Später|Mais tarde
+Open|Abrir|Ouvrir|Öffnen|Abrir
+Open an address|Abrir una dirección|Ouvrir une adresse|Adresse öffnen|Abrir um endereço
+Open the download page|Abrir la página de descarga|Ouvrir la page de téléchargement|Download-Seite öffnen|Abrir a página de download
+Search for another name...|Buscar otro nombre...|Chercher un autre nom...|Nach anderem Namen suchen...|Buscar outro nome...
+Search subtitles|Buscar subtítulos|Chercher des sous-titres|Untertitel suchen|Buscar legendas
+Search the tracker|Buscar en el servicio|Chercher dans le service de suivi|Tracker durchsuchen|Buscar no rastreador
+This is the wrong title...|Este no es el título correcto...|Ce n'est pas le bon titre...|Das ist der falsche Titel...|Este não é o título certo...
+Your password goes to Kitsu only and is not saved.|Tu contraseña solo se envía a Kitsu y no se guarda.|Votre mot de passe n'est envoyé qu'à Kitsu et n'est pas enregistré.|Dein Passwort geht nur an Kitsu und wird nicht gespeichert.|Sua senha vai apenas para o Kitsu e não é salva.

@@ -53,7 +53,7 @@ export_provider!(MyProvider);
 | `Jsoup` `.select(css)` / `.attr(...)` | `host::html_select(html, selector, attr)` |
 | `parseJson` / JSONPath | `serde_json` or `host::json_path(json, path)` |
 | `Base64` / `Mac` HmacSHA256 | `host::base64_encode`, `host::base64_decode`, `host::hmac_sha256` |
-| Cloudflare / WebView bypass | `host::solve_challenge(url)` (requires `allowChallengeSolver: true` in `plugins.json`) |
+| Cloudflare / WebView bypass | Nothing to do: a challenged `http_get`/`http_request` is shown to the user and the call is run again. `host::solve_challenge(url)` (requires `allowChallengeSolver: true` in `plugins.json`) is only needed when the plugin wants the cookies itself |
 | `Log.d` / `println` | `host::log(msg)` |
 
 > **Note:** `ruststream-sdk` does not automatically unpack third-party CloudStream video embed extractors inside the guest. If a `.cs3` delegates to an external hoster not handled by `ruststream-extractors`, resolve that embed URL inside `load_links`.

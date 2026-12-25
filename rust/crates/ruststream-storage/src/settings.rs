@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use ruststream_core::models::SiteClone;
 use serde::{Deserialize, Serialize};
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 1;
@@ -101,6 +104,49 @@ pub enum PlayerResize {
     Zoom,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Profile {
+    pub name: String,
+    /// SHA-256 of the PIN; empty = no PIN. A deterrent on a shared computer, not encryption.
+    pub pin_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SubtitleStyle {
+    pub font: String,
+    /// `#RRGGBB`
+    pub color: String,
+    pub outline_color: String,
+    pub outline: f32,
+    pub shadow: f32,
+    /// Percent
+    pub background_opacity: u8,
+    pub bold: bool,
+    pub italic: bool,
+    pub elevation: u16,
+    /// Drop `[door slams]` and the like.
+    pub remove_captions: bool,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font: "sans-serif".into(),
+            color: "#FFFFFF".into(),
+            outline_color: "#000000".into(),
+            outline: 2.5,
+            shadow: 0.0,
+            background_opacity: 0,
+            bold: false,
+            italic: false,
+            elevation: 20,
+            remove_captions: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -126,6 +172,59 @@ pub struct Settings {
     pub double_tap_seek_secs: u16,
     pub swipe_gestures_enabled: bool,
     pub double_tap_seek_enabled: bool,
+    pub profiles: Vec<Profile>,
+    pub choose_profile_at_start: bool,
+    pub sub_style: SubtitleStyle,
+    /// 0 = best available
+    pub preferred_quality: u32,
+    /// Source name to priority; higher plays first, a negative one is never picked on its own.
+    pub source_priority: HashMap<String, i32>,
+    pub site_clones: Vec<SiteClone>,
+    /// Path of the player to use instead of the built-in one; empty = built-in.
+    pub external_player: String,
+    pub cache_mb: u32,
+    pub cache_secs: u32,
+    pub disk_cache: bool,
+    /// Look up opening and ending times online (AniSkip, TheIntroDB).
+    pub skip_times: bool,
+    pub auto_skip: bool,
+    pub double_tap_pause: bool,
+    pub seek_preview: bool,
+    pub show_player_title: bool,
+    pub show_player_info: bool,
+    pub show_player_labels: bool,
+    /// Empty = all
+    pub provider_langs: Vec<String>,
+    /// `TvType` names; empty = all
+    pub media_types: Vec<String>,
+    /// Search results to leave out, such as `Cam`.
+    pub hidden_qualities: Vec<String>,
+    pub show_sub: bool,
+    pub show_dub: bool,
+    pub group_search: bool,
+    /// Sends what is typed to IMDb, so it is off until asked for.
+    pub search_suggestions: bool,
+    pub save_search_history: bool,
+    pub poster_width: u16,
+    pub poster_titles: bool,
+    pub poster_badges: bool,
+    pub show_cast: bool,
+    pub show_trailers: bool,
+    pub show_fillers: bool,
+    pub random_button: bool,
+    /// 0 = never
+    pub backup_every_hours: u32,
+    pub backup_dir: Option<String>,
+    pub auto_update_plugins: bool,
+    pub auto_download_plugins: bool,
+    pub check_updates: bool,
+    pub prerelease_updates: bool,
+    /// Fetch repositories on GitHub through jsDelivr.
+    pub github_proxy: bool,
+    /// Peers see the user's IP address, so it is off until asked for.
+    pub torrents_enabled: bool,
+    /// Send watched episodes to the signed-in trackers.
+    pub track_progress: bool,
 }
 
 impl Default for Settings {
@@ -153,6 +252,49 @@ impl Default for Settings {
             double_tap_seek_secs: 10,
             swipe_gestures_enabled: true,
             double_tap_seek_enabled: true,
+            profiles: ["Default", "Kids", "Guest"]
+                .map(|n| Profile { name: n.into(), ..Default::default() })
+                .to_vec(),
+            choose_profile_at_start: false,
+            sub_style: SubtitleStyle::default(),
+            preferred_quality: 0,
+            source_priority: HashMap::new(),
+            site_clones: Vec::new(),
+            external_player: String::new(),
+            cache_mb: 150,
+            cache_secs: 60,
+            disk_cache: false,
+            skip_times: true,
+            auto_skip: false,
+            double_tap_pause: true,
+            seek_preview: true,
+            show_player_title: true,
+            show_player_info: true,
+            show_player_labels: true,
+            provider_langs: Vec::new(),
+            media_types: Vec::new(),
+            hidden_qualities: Vec::new(),
+            show_sub: true,
+            show_dub: true,
+            group_search: true,
+            search_suggestions: false,
+            save_search_history: true,
+            poster_width: 150,
+            poster_titles: true,
+            poster_badges: true,
+            show_cast: true,
+            show_trailers: true,
+            show_fillers: false,
+            random_button: false,
+            backup_every_hours: 0,
+            backup_dir: None,
+            auto_update_plugins: false,
+            auto_download_plugins: false,
+            check_updates: true,
+            prerelease_updates: false,
+            github_proxy: false,
+            torrents_enabled: false,
+            track_progress: true,
         }
     }
 }
@@ -168,6 +310,11 @@ impl Settings {
         }
         parsed.parallel_downloads = parsed.parallel_downloads.clamp(1, 8);
         parsed.playback_speed = parsed.playback_speed.clamp(0.1, 2.0);
+        parsed.cache_mb = parsed.cache_mb.clamp(16, 4096);
+        parsed.poster_width = parsed.poster_width.clamp(100, 260);
+        if !parsed.profiles.iter().any(|p| p.name == parsed.active_profile) {
+            parsed.profiles.push(Profile { name: parsed.active_profile.clone(), ..Default::default() });
+        }
         parsed
     }
 }

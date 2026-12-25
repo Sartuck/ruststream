@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use ruststream_core::api::{LinkEvent, LinkSink, MainApi, MainPageRequest, ProviderInfo};
 use ruststream_core::error::RustStreamError;
@@ -10,6 +12,8 @@ use ruststream_core::utils::fix_url;
 use ruststream_http::client::{HttpClient, HttpConfig};
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
+
+use crate::Challenges;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,18 +188,51 @@ fn render_template(tpl: &str, main_url: &str, query: &str, page: u32) -> String 
 pub struct DeclarativeProvider {
     spec: DeclarativeSpec,
     http: HttpClient,
+    challenges: Arc<Challenges>,
 }
 
 impl DeclarativeProvider {
     pub fn from_json(json: &str) -> Result<Self, RustStreamError> {
         let spec = DeclarativeSpec::from_json(json)?;
         let http = HttpClient::new(HttpConfig::default())?;
-        Ok(Self { spec, http })
+        Ok(Self { spec, http, challenges: Arc::default() })
+    }
+
+    /// The same provider on another address. Its answers then already name the new site.
+    pub(crate) fn on_site(mut self, from: &str, to: &str) -> Self {
+        self.spec.main_url = crate::site_clone::swap_origin(&self.spec.main_url, from, to);
+        self
     }
 
     pub fn from_spec(spec: DeclarativeSpec, http: HttpClient) -> Result<Self, RustStreamError> {
         spec.validate()?;
-        Ok(Self { spec, http })
+        Ok(Self { spec, http, challenges: Arc::default() })
+    }
+
+    pub fn with_challenges(mut self, challenges: Arc<Challenges>) -> Self {
+        self.challenges = challenges;
+        self
+    }
+
+    async fn page(&self, url: &str) -> Result<String, RustStreamError> {
+        let start = Instant::now();
+        match self.fetch(url).await {
+            Err(RustStreamError::CloudflareChallenge(blocked))
+                if self.challenges.clear(&blocked, start).await =>
+            {
+                self.fetch(url).await
+            }
+            other => other,
+        }
+    }
+
+    async fn fetch(&self, url: &str) -> Result<String, RustStreamError> {
+        let headers = self.challenges.session_for(url).map(|session| {
+            let mut headers = HashMap::new();
+            session.apply_to_headers(&mut headers);
+            headers
+        });
+        self.http.get_text(url, headers.as_ref()).await
     }
 
     fn parse_items(&self, html: &str, page_url: &str, page_spec: &PageSpec) -> Result<Vec<SearchResponse>, RustStreamError> {
@@ -256,7 +293,7 @@ impl MainApi for DeclarativeProvider {
             return Ok(HomePageResponse::default());
         };
         let url = render_template(&page_spec.url_template, &self.spec.main_url, "", page);
-        let html = self.http.get_text(&url, None).await?;
+        let html = self.page(&url).await?;
         let list = self.parse_items(&html, &url, page_spec)?;
         Ok(HomePageResponse {
             items: vec![HomePageList {
@@ -276,7 +313,7 @@ impl MainApi for DeclarativeProvider {
             return Ok(Vec::new());
         };
         let url = render_template(&page_spec.url_template, &self.spec.main_url, query, page);
-        let html = self.http.get_text(&url, None).await?;
+        let html = self.page(&url).await?;
         self.parse_items(&html, &url, page_spec)
     }
 
@@ -284,7 +321,7 @@ impl MainApi for DeclarativeProvider {
         let Some(ref load_spec) = self.spec.load else {
             return Err(RustStreamError::Unsupported("load not configured".into()));
         };
-        let html = self.http.get_text(url, None).await?;
+        let html = self.page(url).await?;
         let doc = Html::parse_document(&html);
         let title_sel = check_selector(&load_spec.title_selector, "titleSelector")?;
         let name = doc
@@ -370,7 +407,7 @@ impl MainApi for DeclarativeProvider {
                 links_spec.is_m3u8,
             ))]);
         };
-        let html = self.http.get_text(data, None).await?;
+        let html = self.page(data).await?;
         let doc = Html::parse_document(&html);
         let sel = check_selector(sel_str, "linkSelector")?;
         let attr = links_spec.link_attr.as_deref().unwrap_or("src");
@@ -404,7 +441,7 @@ impl MainApi for DeclarativeProvider {
             }
         }
         if let Some(ref sub_sel_str) = links_spec.subtitle_selector {
-            if let Ok(html) = self.http.get_text(data, None).await {
+            if let Ok(html) = self.page(data).await {
                 if let Ok(sub_sel) = check_selector(sub_sel_str, "subtitleSelector") {
                     let subs = {
                         let doc = Html::parse_document(&html);
@@ -436,6 +473,10 @@ impl MainApi for DeclarativeProvider {
             }
         }
         Ok(())
+    }
+
+    fn load_links_timeout(&self) -> Option<Duration> {
+        Some(crate::DEFAULT_LOAD_LINKS_DEADLINE + crate::challenge::SOLVE_ALLOWANCE)
     }
 
     fn allow_lan(&self) -> bool {

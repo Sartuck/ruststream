@@ -6,7 +6,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, RwLock};
 
 pub mod libmpv;
-pub use libmpv::LibmpvBackend;
+pub use libmpv::{FrameGrabber, LibmpvBackend};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,6 +102,10 @@ pub enum PlayerCommand {
     SetAudioTrack(Option<i64>),
     SetSubtitleTrack(Option<i64>),
     SetVideoTrack(Option<i64>),
+    /// Add a track to the open video: a file path or URL. A subtitle is shown at once.
+    AddTrack { audio: bool, url: String, title: String, lang: String },
+    /// mpv properties the app derives from its settings, such as the subtitle style.
+    SetProperties(Vec<(&'static str, String)>),
     Stop,
 }
 
@@ -255,7 +259,9 @@ impl PlayerBackend for ExternalMpvBackend {
             | PlayerCommand::SetHwdec(_)
             | PlayerCommand::SetAudioTrack(_)
             | PlayerCommand::SetSubtitleTrack(_)
-            | PlayerCommand::SetVideoTrack(_) => {}
+            | PlayerCommand::SetVideoTrack(_)
+            | PlayerCommand::AddTrack { .. }
+            | PlayerCommand::SetProperties(_) => {}
             PlayerCommand::Stop => {
                 st.is_playing = false;
                 st.active_url = None;
@@ -326,7 +332,9 @@ impl PlayerBackend for InMemoryPlayer {
             | PlayerCommand::SetHwdec(_)
             | PlayerCommand::SetAudioTrack(_)
             | PlayerCommand::SetSubtitleTrack(_)
-            | PlayerCommand::SetVideoTrack(_) => {}
+            | PlayerCommand::SetVideoTrack(_)
+            | PlayerCommand::AddTrack { .. }
+            | PlayerCommand::SetProperties(_) => {}
             PlayerCommand::Stop => {
                 st.is_playing = false;
                 st.active_url = None;

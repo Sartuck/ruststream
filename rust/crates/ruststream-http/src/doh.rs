@@ -18,6 +18,20 @@ pub enum DohProvider {
     Google,
     Quad9,
     AdGuard,
+    DnsSb,
+    CanadianShield,
+}
+
+fn over_https(ips: [&str; 2], name: &str) -> ResolverConfig {
+    let mut group = NameServerConfigGroup::new();
+    for ip in ips {
+        if let Ok(addr) = format!("{ip}:443").parse::<SocketAddr>() {
+            let mut ns = NameServerConfig::new(addr, Protocol::Https);
+            ns.tls_dns_name = Some(name.to_string());
+            group.push(ns);
+        }
+    }
+    ResolverConfig::from_parts(None, vec![], group)
 }
 
 impl DohProvider {
@@ -28,6 +42,8 @@ impl DohProvider {
             Self::Google => Some("https://dns.google/dns-query"),
             Self::Quad9 => Some("https://dns.quad9.net/dns-query"),
             Self::AdGuard => Some("https://dns.adguard-dns.com/dns-query"),
+            Self::DnsSb => Some("https://doh.dns.sb/dns-query"),
+            Self::CanadianShield => Some("https://private.canadianshield.cira.ca/dns-query"),
         }
     }
 
@@ -37,16 +53,10 @@ impl DohProvider {
             Self::Cloudflare => ResolverConfig::cloudflare_https(),
             Self::Google => ResolverConfig::google_https(),
             Self::Quad9 => ResolverConfig::quad9_https(),
-            Self::AdGuard => {
-                let mut group = NameServerConfigGroup::new();
-                for ip in ["94.140.14.14", "94.140.15.15"] {
-                    if let Ok(addr) = format!("{ip}:443").parse::<SocketAddr>() {
-                        let mut ns = NameServerConfig::new(addr, Protocol::Https);
-                        ns.tls_dns_name = Some("dns.adguard-dns.com".to_string());
-                        group.push(ns);
-                    }
-                }
-                ResolverConfig::from_parts(None, vec![], group)
+            Self::AdGuard => over_https(["94.140.14.14", "94.140.15.15"], "dns.adguard-dns.com"),
+            Self::DnsSb => over_https(["185.222.222.222", "45.11.45.11"], "doh.dns.sb"),
+            Self::CanadianShield => {
+                over_https(["149.112.121.10", "149.112.122.10"], "private.canadianshield.cira.ca")
             }
         };
         // Prefer IPv4 DoH nameservers when present so IPv4-only networks don't fail with

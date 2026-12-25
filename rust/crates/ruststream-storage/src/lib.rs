@@ -1,7 +1,7 @@
 pub mod settings;
 pub use settings::{
-    AccentColor, AppLayout, BaseTheme, PlayerResize, Settings, CURRENT_SETTINGS_VERSION,
-    SETTINGS_STORAGE_KEY,
+    AccentColor, AppLayout, BaseTheme, PlayerResize, Profile, Settings, SubtitleStyle,
+    CURRENT_SETTINGS_VERSION, SETTINGS_STORAGE_KEY,
 };
 
 use std::collections::HashMap;
@@ -68,19 +68,69 @@ pub struct ResumePosition {
     pub updated_at: i64,
 }
 
+/// The per-profile lists that need no columns of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Favorite,
+    Subscription,
+    /// Name and poster of a watched title; history itself only knows its URL.
+    Title,
+    Search,
+}
+
+impl ItemKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Favorite => "favorite",
+            Self::Subscription => "subscription",
+            Self::Title => "title",
+            Self::Search => "search",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub key: String,
+    pub json: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupItem {
+    kind: String,
+    #[serde(flatten)]
+    item: Item,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ProfileData {
+    bookmarks: Vec<Bookmark>,
+    history: Vec<ResumePosition>,
+    items: Vec<BackupItem>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct BackupPayload {
-    bookmarks: Vec<Bookmark>,
-    history: Vec<ResumePosition>,
+    /// The default profile, at the top level as in backups made before profiles had data.
+    #[serde(flatten)]
+    default_profile: ProfileData,
+    profiles: HashMap<String, ProfileData>,
     settings: HashMap<String, String>,
 }
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
+pub const DEFAULT_PROFILE: &str = "Default";
 
 /// SQLite-backed persistence for bookmarks, watch history, settings, credentials, and backups.
 pub struct Storage {
     conn: Mutex<Connection>,
+    /// Bookmarks, history and items belong to this profile.
+    profile: Mutex<String>,
 }
 
 impl Storage {
@@ -163,9 +213,137 @@ impl Storage {
             )
             .map_err(db_err)?;
         }
-        Ok(Self {
+        if current < 3 {
+            // Profiles used to share one library: it becomes the default profile's.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE bookmarks_v3 (
+                    profile TEXT NOT NULL DEFAULT 'Default',
+                    url TEXT NOT NULL,
+                    api_name TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    tv_type TEXT NOT NULL,
+                    poster_url TEXT,
+                    watch_status TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile, url)
+                );
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    url TEXT PRIMARY KEY, api_name TEXT NOT NULL, name TEXT NOT NULL, tv_type TEXT NOT NULL,
+                    poster_url TEXT, watch_status TEXT NOT NULL, updated_at INTEGER NOT NULL
+                );
+                INSERT INTO bookmarks_v3 (url, api_name, name, tv_type, poster_url, watch_status, updated_at)
+                    SELECT url, api_name, name, tv_type, poster_url, watch_status, updated_at FROM bookmarks;
+                DROP TABLE bookmarks;
+                ALTER TABLE bookmarks_v3 RENAME TO bookmarks;
+                CREATE TABLE history_v3 (
+                    profile TEXT NOT NULL DEFAULT 'Default',
+                    media_url TEXT NOT NULL,
+                    episode_data TEXT NOT NULL,
+                    position_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile, media_url, episode_data)
+                );
+                INSERT INTO history_v3 (media_url, episode_data, position_ms, duration_ms, updated_at)
+                    SELECT media_url, episode_data, position_ms, duration_ms, updated_at FROM history;
+                DROP TABLE history;
+                ALTER TABLE history_v3 RENAME TO history;
+                CREATE TABLE items (
+                    profile TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile, kind, key)
+                );
+                PRAGMA user_version = 3;
+                COMMIT;",
+            )
+            .map_err(db_err)?;
+        }
+        let store = Self {
             conn: Mutex::new(conn),
-        })
+            profile: Mutex::new(DEFAULT_PROFILE.into()),
+        };
+        store.set_profile(&store.load_settings().active_profile);
+        Ok(store)
+    }
+
+    pub fn profile(&self) -> String {
+        self.profile.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_profile(&self, name: &str) {
+        *self.profile.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
+    }
+
+    /// Move everything a profile holds to a new name.
+    pub fn rename_profile(&self, from: &str, to: &str) -> Result<(), RustStreamError> {
+        self.each_profile_table(|t| format!("UPDATE {t} SET profile = ?2 WHERE profile = ?1"), params![from, to])
+    }
+
+    pub fn delete_profile(&self, name: &str) -> Result<(), RustStreamError> {
+        self.each_profile_table(|t| format!("DELETE FROM {t} WHERE profile = ?1"), params![name])
+    }
+
+    fn each_profile_table(
+        &self,
+        sql: impl Fn(&str) -> String,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<(), RustStreamError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        for table in ["bookmarks", "history", "items"] {
+            tx.execute(&sql(table), params).map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    pub fn put_item(&self, kind: ItemKind, item: &Item) -> Result<(), RustStreamError> {
+        write_item(&*self.lock()?, &self.profile(), kind.as_str(), item)
+    }
+
+    pub fn remove_item(&self, kind: ItemKind, key: &str) -> Result<(), RustStreamError> {
+        self.lock()?
+            .execute(
+                "DELETE FROM items WHERE profile = ?1 AND kind = ?2 AND key = ?3",
+                params![self.profile(), kind.as_str(), key],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn clear_items(&self, kind: ItemKind) -> Result<(), RustStreamError> {
+        self.lock()?
+            .execute("DELETE FROM items WHERE profile = ?1 AND kind = ?2", params![self.profile(), kind.as_str()])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Newest first.
+    pub fn list_items(&self, kind: ItemKind) -> Result<Vec<Item>, RustStreamError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT key, json, updated_at FROM items WHERE profile = ?1 AND kind = ?2 ORDER BY updated_at DESC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![self.profile(), kind.as_str()], |r| {
+                Ok(Item { key: r.get(0)?, json: r.get(1)?, updated_at: r.get(2)? })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Forget where one episode was left, or the whole title.
+    pub fn remove_resume(&self, media_url: &str, episode_data: Option<&str>) -> Result<(), RustStreamError> {
+        self.lock()?
+            .execute(
+                "DELETE FROM history WHERE profile = ?1 AND media_url = ?2 AND (?3 IS NULL OR episode_data = ?3)",
+                params![self.profile(), media_url, episode_data],
+            )
+            .map_err(db_err)?;
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, RustStreamError> {
@@ -175,36 +353,31 @@ impl Storage {
     }
 
     pub fn upsert_bookmark(&self, b: &Bookmark) -> Result<(), RustStreamError> {
-        write_bookmark(&*self.lock()?, b)
+        write_bookmark(&*self.lock()?, &self.profile(), b)
     }
 
     pub fn remove_bookmark(&self, url: &str) -> Result<(), RustStreamError> {
         self.lock()?
-            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])
+            .execute("DELETE FROM bookmarks WHERE profile = ?1 AND url = ?2", params![self.profile(), url])
             .map_err(db_err)?;
         Ok(())
     }
 
     pub fn list_bookmarks(&self, status: Option<WatchStatus>) -> Result<Vec<Bookmark>, RustStreamError> {
+        self.bookmarks_of(&self.profile(), status)
+    }
+
+    fn bookmarks_of(&self, profile: &str, status: Option<WatchStatus>) -> Result<Vec<Bookmark>, RustStreamError> {
         let conn = self.lock()?;
-        let (sql, filter) = match status {
-            Some(s) => (
+        let mut stmt = conn
+            .prepare(
                 "SELECT url, api_name, name, tv_type, poster_url, watch_status, updated_at
-                 FROM bookmarks WHERE watch_status = ?1 ORDER BY updated_at DESC",
-                Some(s.as_str()),
-            ),
-            None => (
-                "SELECT url, api_name, name, tv_type, poster_url, watch_status, updated_at
-                 FROM bookmarks ORDER BY updated_at DESC",
-                None,
-            ),
-        };
-        let mut stmt = conn.prepare(sql).map_err(db_err)?;
-        let rows = match filter {
-            Some(s) => stmt.query_map(params![s], row_to_bookmark),
-            None => stmt.query_map([], row_to_bookmark),
-        }
-        .map_err(db_err)?;
+                 FROM bookmarks WHERE profile = ?1 AND (?2 IS NULL OR watch_status = ?2) ORDER BY updated_at DESC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![profile, status.map(WatchStatus::as_str)], row_to_bookmark)
+            .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
@@ -223,7 +396,7 @@ impl Storage {
             duration_ms,
             updated_at,
         };
-        write_resume(&*self.lock()?, &pos)
+        write_resume(&*self.lock()?, &self.profile(), &pos)
     }
 
     pub fn get_resume(
@@ -234,8 +407,8 @@ impl Storage {
         self.lock()?
             .query_row(
                 "SELECT media_url, episode_data, position_ms, duration_ms, updated_at
-                 FROM history WHERE media_url = ?1 AND episode_data = ?2",
-                params![media_url, episode_data],
+                 FROM history WHERE profile = ?1 AND media_url = ?2 AND episode_data = ?3",
+                params![self.profile(), media_url, episode_data],
                 row_to_resume,
             )
             .optional()
@@ -247,8 +420,8 @@ impl Storage {
         // With MAX(), SQLite takes the other columns from the row that holds the maximum.
         self.query_history(
             "SELECT media_url, episode_data, position_ms, duration_ms, MAX(updated_at) AS latest
-             FROM history GROUP BY media_url ORDER BY latest DESC LIMIT ?1",
-            params![limit as i64],
+             FROM history WHERE profile = ?1 GROUP BY media_url ORDER BY latest DESC LIMIT ?2",
+            params![self.profile(), limit as i64],
         )
     }
 
@@ -256,8 +429,8 @@ impl Storage {
     pub fn list_episode_progress(&self, media_url: &str) -> Result<Vec<ResumePosition>, RustStreamError> {
         self.query_history(
             "SELECT media_url, episode_data, position_ms, duration_ms, updated_at
-             FROM history WHERE media_url = ?1 ORDER BY updated_at DESC",
-            params![media_url],
+             FROM history WHERE profile = ?1 AND media_url = ?2 ORDER BY updated_at DESC",
+            params![self.profile(), media_url],
         )
     }
 
@@ -325,11 +498,11 @@ impl Storage {
     }
 
     pub fn export_backup(&self) -> Result<String, RustStreamError> {
-        let bookmarks = self.list_bookmarks(None)?;
-        let history = self.query_history(
-            "SELECT media_url, episode_data, position_ms, duration_ms, updated_at FROM history",
-            [],
-        )?;
+        let mut profiles: HashMap<String, ProfileData> = HashMap::new();
+        for name in self.profiles_with_data()? {
+            let data = self.profile_data(&name)?;
+            profiles.insert(name, data);
+        }
         let settings = {
             let conn = self.lock()?;
             let mut stmt = conn.prepare("SELECT key, value FROM settings").map_err(db_err)?;
@@ -339,11 +512,42 @@ impl Storage {
             rows.collect::<Result<HashMap<_, _>, _>>().map_err(db_err)?
         };
         serde_json::to_string_pretty(&BackupPayload {
-            bookmarks,
-            history,
+            default_profile: profiles.remove(DEFAULT_PROFILE).unwrap_or_default(),
+            profiles,
             settings,
         })
         .map_err(|e| RustStreamError::Parse(e.to_string()))
+    }
+
+    fn profiles_with_data(&self) -> Result<Vec<String>, RustStreamError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT profile FROM bookmarks UNION SELECT profile FROM history UNION SELECT profile FROM items")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    fn profile_data(&self, name: &str) -> Result<ProfileData, RustStreamError> {
+        let bookmarks = self.bookmarks_of(name, None)?;
+        let history = self.query_history(
+            "SELECT media_url, episode_data, position_ms, duration_ms, updated_at FROM history WHERE profile = ?1",
+            params![name],
+        )?;
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT kind, key, json, updated_at FROM items WHERE profile = ?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![name], |r| {
+                Ok(BackupItem {
+                    kind: r.get(0)?,
+                    item: Item { key: r.get(1)?, json: r.get(2)?, updated_at: r.get(3)? },
+                })
+            })
+            .map_err(db_err)?;
+        let items = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        Ok(ProfileData { bookmarks, history, items })
     }
 
     pub fn import_backup(&self, json: &str) -> Result<(), RustStreamError> {
@@ -352,46 +556,65 @@ impl Storage {
         // All or nothing, under one lock: dropping `tx` after an error undoes this restore only.
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(db_err)?;
-        for bm in &payload.bookmarks {
-            write_bookmark(&tx, bm)?;
-        }
-        for pos in &payload.history {
-            write_resume(&tx, pos)?;
+        let default = (DEFAULT_PROFILE, &payload.default_profile);
+        for (name, data) in payload.profiles.iter().map(|(n, d)| (n.as_str(), d)).chain([default]) {
+            for bm in &data.bookmarks {
+                write_bookmark(&tx, name, bm)?;
+            }
+            for pos in &data.history {
+                write_resume(&tx, name, pos)?;
+            }
+            for i in &data.items {
+                write_item(&tx, name, &i.kind, &i.item)?;
+            }
         }
         for (k, v) in &payload.settings {
             write_setting(&tx, k, v)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        drop(conn);
+        self.set_profile(&self.load_settings().active_profile);
+        Ok(())
     }
 }
 
-fn write_bookmark(conn: &Connection, b: &Bookmark) -> Result<(), RustStreamError> {
+fn write_item(conn: &Connection, profile: &str, kind: &str, i: &Item) -> Result<(), RustStreamError> {
+    conn.execute(
+        "INSERT INTO items (profile, kind, key, json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(profile, kind, key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+        params![profile, kind, i.key, i.json, i.updated_at],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn write_bookmark(conn: &Connection, profile: &str, b: &Bookmark) -> Result<(), RustStreamError> {
     let tv_type = serde_json::to_string(&b.tv_type).map_err(|e| RustStreamError::Parse(e.to_string()))?;
     conn.execute(
-        "INSERT INTO bookmarks (url, api_name, name, tv_type, poster_url, watch_status, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(url) DO UPDATE SET
+        "INSERT INTO bookmarks (profile, url, api_name, name, tv_type, poster_url, watch_status, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(profile, url) DO UPDATE SET
            api_name = excluded.api_name,
            name = excluded.name,
            tv_type = excluded.tv_type,
            poster_url = excluded.poster_url,
            watch_status = excluded.watch_status,
            updated_at = excluded.updated_at",
-        params![b.url, b.api_name, b.name, tv_type, b.poster_url, b.watch_status.as_str(), b.updated_at],
+        params![profile, b.url, b.api_name, b.name, tv_type, b.poster_url, b.watch_status.as_str(), b.updated_at],
     )
     .map_err(db_err)?;
     Ok(())
 }
 
-fn write_resume(conn: &Connection, p: &ResumePosition) -> Result<(), RustStreamError> {
+fn write_resume(conn: &Connection, profile: &str, p: &ResumePosition) -> Result<(), RustStreamError> {
     conn.execute(
-        "INSERT INTO history (media_url, episode_data, position_ms, duration_ms, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(media_url, episode_data) DO UPDATE SET
+        "INSERT INTO history (profile, media_url, episode_data, position_ms, duration_ms, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(profile, media_url, episode_data) DO UPDATE SET
            position_ms = excluded.position_ms,
            duration_ms = excluded.duration_ms,
            updated_at = excluded.updated_at",
-        params![p.media_url, p.episode_data, p.position_ms as i64, p.duration_ms as i64, p.updated_at],
+        params![profile, p.media_url, p.episode_data, p.position_ms as i64, p.duration_ms as i64, p.updated_at],
     )
     .map_err(db_err)?;
     Ok(())
@@ -504,10 +727,38 @@ mod tests {
         )
         .unwrap();
         let store = Storage::from_conn(conn).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         store.set_resume("show", "ep-2", 6, 10, 3).unwrap();
         assert_eq!(store.get_resume("show", "ep-1").unwrap().unwrap().position_ms, 5);
         assert_eq!(store.list_history(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn profiles_are_separate_and_survive_backup_rename_and_delete() {
+        let store = Storage::open_in_memory().unwrap();
+        let fav = Item { key: "u".into(), json: "{}".into(), updated_at: 1 };
+        store.set_resume("show", "ep", 1, 10, 1).unwrap();
+        store.set_profile("Kids");
+        assert!(store.list_history(10).unwrap().is_empty());
+        store.set_resume("show", "ep", 5, 10, 1).unwrap();
+        store.put_item(ItemKind::Favorite, &fav).unwrap();
+        assert!(store.list_items(ItemKind::Subscription).unwrap().is_empty());
+
+        let copy = Storage::open_in_memory().unwrap();
+        copy.import_backup(&store.export_backup().unwrap()).unwrap();
+        assert_eq!(copy.get_resume("show", "ep").unwrap().unwrap().position_ms, 1);
+        copy.set_profile("Kids");
+        assert_eq!(copy.get_resume("show", "ep").unwrap().unwrap().position_ms, 5);
+        assert_eq!(copy.list_items(ItemKind::Favorite).unwrap(), [fav]);
+
+        store.rename_profile("Kids", "Teens").unwrap();
+        assert!(store.list_history(10).unwrap().is_empty());
+        store.set_profile("Teens");
+        assert_eq!(store.list_history(10).unwrap().len(), 1);
+        store.delete_profile("Teens").unwrap();
+        assert!(store.list_items(ItemKind::Favorite).unwrap().is_empty());
+        store.set_profile(DEFAULT_PROFILE);
+        assert_eq!(store.list_history(10).unwrap().len(), 1);
     }
 
     #[test]

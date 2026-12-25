@@ -2,7 +2,9 @@ import { ScrollView, LineEdit, Palette } from "std-widgets.slint";
 import { CloudStreamPlayer, PlayerTheme, PlayerFormat, EpisodeItem, LinkItem, TrackItem, ChoiceRow } from "player.slint";
 import { Theme, MediaCard, Press, Pill, ActionButton, NavButton, Chip, PageTitle, EmptyState, PrefGroup, PrefRow, Modal, PosterCard, PosterGrid, TitleBar, Splash, Toast } from "widgets.slint";
 import { EpisodeRow, EpisodeCard, SelectButton } from "episodes.slint";
-export { EpisodeItem, LinkItem, PlayerTheme, PlayerFormat, Theme, MediaCard }
+import { Ext, Tr, MenuItem, PrefEntry, PrefSection, DownloadRow } from "ext.slint";
+import { ExtDialogs, ExtPrefs, DownloadCard, PipOverlay } from "dialogs.slint";
+export { EpisodeItem, LinkItem, PlayerTheme, PlayerFormat, Theme, MediaCard, Ext, Tr, MenuItem, PrefEntry, PrefSection, DownloadRow }
 
 export struct HomeRow {
     name: string,
@@ -26,14 +28,32 @@ export struct PluginItem {
     installed: bool,
 }
 
-export struct DownloadItem {
-    name: string,
-    status: string,
-}
-
 export struct ChoiceItem {
     label: string,
     value: string,
+}
+
+component CardRow inherits VerticalLayout {
+    in property <HomeRow> data;
+    callback opened(MediaCard);
+    spacing: 12px;
+    Text {
+        text: Tr.s(data.name);
+        color: Theme.text;
+        font-size: 20px;
+        font-weight: 700;
+    }
+    ScrollView {
+        height: Ext.poster-width * 1.5 + (Ext.poster-titles ? 50px : 0px) + 15px;
+        HorizontalLayout {
+            spacing: 16px;
+            alignment: start;
+            for card in data.cards : PosterCard {
+                card: card;
+                clicked => { root.opened(card); }
+            }
+        }
+    }
 }
 
 export component AppWindow inherits Window {
@@ -41,13 +61,15 @@ export component AppWindow inherits Window {
     icon: @image-url("../../../../logo.svg");
     preferred-width: 1200px;
     preferred-height: 760px;
-    min-width: 860px;
-    min-height: 580px;
+    min-width: Ext.pip ? 240px : 860px;
+    min-height: Ext.pip ? 135px : 580px;
+    always-on-top: Ext.pip;
     no-frame: true;
     // A maximized window must not resize, or its edge would swallow clicks on the close button.
     resize-border-width: root.maximized || root.full-screen ? 0px : 5px;
     background: player-active ? transparent : Theme.bg;
 
+    in-out property <bool> restore-maximized: false; // the window was maximized before full screen
     property <bool> splash-active: true;
     property <bool> on-home: !player-active && !showing-detail && active-tab == 0;
     property <bool> page-scrolled: false;
@@ -69,13 +91,11 @@ export component AppWindow inherits Window {
     // Search
     in-out property <string> search-query: "";
     in-out property <[MediaCard]> search-results: [];
+    in property <[HomeRow]> search-rows: []; // one per provider
+    in property <[MediaCard]> recommendations: [];
 
     // Library
     in-out property <[MediaCard]> bookmarks: [];
-    in-out property <int> library-filter: 0; // 0=All, 1=Watching, 2=Completed, 3=On Hold, 4=Dropped, 5=Plan to Watch
-
-    // Downloads
-    in-out property <[DownloadItem]> downloads: [];
 
     // Settings & Extensions
     in-out property <int> settings-category: 0; // 0=General, 1=Player, 2=Providers, 3=UI, 4=Updates, 5=Account, 6=Extensions
@@ -85,6 +105,7 @@ export component AppWindow inherits Window {
     in-out property <bool> setting-hwdec: true;
     in-out property <string> setting-doh: "cloudflare";
     in-out property <string> setting-profile: "Default";
+    in property <string> profile-initial: "D";
     in-out property <string> setting-layout: "Auto";
     in-out property <string> setting-sub-size: "42";
     in-out property <string> setting-resize-default: "Fit";
@@ -96,6 +117,7 @@ export component AppWindow inherits Window {
     in-out property <string> player-engine-label: "libmpv";
     in-out property <string> repo-url-input: "";
     in-out property <bool> repo-loading: false;
+    in-out property <bool> plugins-refreshing: false;
     in-out property <[string]> added-repos: [];
     in-out property <[PluginItem]> available-plugins: [];
     in-out property <[string]> installed-plugins: [];
@@ -203,10 +225,12 @@ export component AppWindow inherits Window {
         { label: "Google", value: "google" },
         { label: "Quad9", value: "quad9" },
         { label: "AdGuard", value: "adguard" },
+        { label: "DNS.SB", value: "dns.sb" },
+        { label: "Canadian Shield", value: "canadian shield" },
         { label: "Off", value: "none" },
     ];
     pure function dns-label() -> string {
-        return setting-doh == "cloudflare" ? "Cloudflare" : (setting-doh == "google" ? "Google" : (setting-doh == "quad9" ? "Quad9" : (setting-doh == "adguard" ? "AdGuard" : "Off")));
+        return setting-doh == "cloudflare" ? "Cloudflare" : (setting-doh == "google" ? "Google" : (setting-doh == "quad9" ? "Quad9" : (setting-doh == "adguard" ? "AdGuard" : (setting-doh == "dns.sb" ? "DNS.SB" : (setting-doh == "canadian shield" ? "Canadian Shield" : "Off")))));
     }
     function choose(key: string, title: string, items: [ChoiceItem], current: string) {
         choice-title = title;
@@ -215,6 +239,15 @@ export component AppWindow inherits Window {
         choice-key = key;
     }
     changed choice-key => { key-scope.focus(); }
+    property <bool> ext-dialog: Ext.menu-key != "" || Ext.prompt-key != "" || Ext.info-title != "";
+    // Also on opening: the focused element may be gone, and then Escape would reach nothing.
+    changed ext-dialog => { if Ext.prompt-key == "" { key-scope.focus(); } }
+    public function run-search-now(query: string) {
+        search-query = query;
+        showing-detail = false;
+        active-tab = 1;
+        root.run-search(query);
+    }
 
     // Toast
     in-out property <string> toast-message: "";
@@ -241,8 +274,8 @@ export component AppWindow inherits Window {
     callback close-detail();
     callback run-search(string);
     callback play-episode(string, string); // provider, episode_data
-    callback toggle-bookmark();
     callback add-repo(string);
+    callback refresh-plugins();
     callback remove-repo(string);
     callback install-plugin(string, string, string); // internal_name, url, sha256
     callback uninstall-plugin(string);
@@ -257,10 +290,7 @@ export component AppWindow inherits Window {
     callback player-select-video-track(int);
     callback select-theme(int);
     callback select-accent(int);
-    callback select-library-filter(int);
     callback change-setting(string, string); // key, new value (ignored by the switches)
-    callback export-backup();
-    callback import-backup();
     callback download-episode(string, string, string); // provider, data, filename
     callback player-prev-episode();
     callback player-next-episode();
@@ -295,7 +325,18 @@ export component AppWindow inherits Window {
                 choice-key = "";
                 return accept;
             }
+            if event.text == Key.Escape && ext-dialog {
+                Ext.menu-key = "";
+                Ext.prompt-key = "";
+                Ext.info-title = "";
+                return accept;
+            }
+            if ext-dialog { return reject; }
             if player-active {
+                if (event.text == Key.Escape && Ext.pip) || event.text == "p" || event.text == "P" {
+                    Ext.action("pip", "", "");
+                    return accept;
+                }
                 if event.text == Key.Tab || event.text == Key.Backtab {
                     root.player-user-interaction();
                     return reject;
@@ -425,11 +466,11 @@ export component AppWindow inherits Window {
                 fullscreen: root.full-screen;
                 duration-ms: player-duration-ms;
                 title: player-title;
-                episode-title: detail-episodes.length > 1 && player-active-episode-index >= 0 ? detail-episodes[player-active-episode-index].name : "";
+                episode-title: !Ext.direct && detail-episodes.length > 1 && player-active-episode-index >= 0 ? detail-episodes[player-active-episode-index].name : "";
                 resolution-text: player-resolution;
                 video-info-text: player-video-info;
                 meta-line: player-meta-line;
-                overview: detail-plot;
+                overview: Ext.direct ? "" : detail-plot;
                 position-text: player-position-text;
                 duration-text: player-duration-text;
                 remaining-duration-text: player-remaining-duration-text;
@@ -457,7 +498,7 @@ export component AppWindow inherits Window {
                 active-audio-id: player-active-audio-id;
                 video-tracks: player-video-tracks;
                 active-video-id: player-active-video-id;
-                episodes: detail-episodes;
+                episodes: Ext.direct ? [] : detail-episodes;
                 active-episode-index: player-active-episode-index;
                 has-next-episode: has-next-episode;
 
@@ -525,7 +566,7 @@ export component AppWindow inherits Window {
                                 border-radius: 24px;
                                 background: Theme.primary;
                                 Text {
-                                    text: setting-profile == "Kids" ? "K" : (setting-profile == "Guest" ? "G" : "D");
+                                    text: profile-initial;
                                     color: Theme.on-primary;
                                     font-size: 20px;
                                     font-weight: 700;
@@ -534,13 +575,13 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 Text { text: setting-profile; color: Theme.text; font-size: 16px; font-weight: 600; }
-                                Text { text: "Switch profile"; color: Theme.muted; font-size: 12px; }
+                                Text { text: Tr.s("Switch profile"); color: Theme.muted; font-size: 12px; }
                             }
                         }
                         prof-ta := Press {
                             name: "Switch profile, " + setting-profile;
                             ring-radius: 12px;
-                            clicked => { root.choose("profile", "Profile", [{ label: "Default", value: "Default" }, { label: "Kids", value: "Kids" }, { label: "Guest", value: "Guest" }], setting-profile); }
+                            clicked => { Ext.action("profiles", "", ""); }
                         }
                     }
 
@@ -566,7 +607,7 @@ export component AppWindow inherits Window {
                             }
                             Text {
                                 horizontal-stretch: 1;
-                                text: cat.label;
+                                text: Tr.s(cat.label);
                                 color: settings-category == idx ? Theme.text : Theme.muted;
                                 font-size: 14px;
                                 font-weight: 600;
@@ -605,7 +646,7 @@ export component AppWindow inherits Window {
                         spacing: 20px;
                         alignment: start;
 
-                        PageTitle { text: categories[settings-category].label; }
+                        PageTitle { text: Tr.s(categories[settings-category].label); }
 
                         if settings-category == 0 : VerticalLayout {
                             spacing: 24px;
@@ -794,14 +835,14 @@ export component AppWindow inherits Window {
                                 PrefRow {
                                     icon: @image-url("icons/baseline_save_as_24.svg");
                                     title: "Back up data";
-                                    summary: "Save your library and settings to ruststream-backup.json";
-                                    clicked => { root.export-backup(); }
+                                    summary: "Save your library and settings to a file";
+                                    clicked => { Ext.action("backup-save", "", ""); }
                                 }
                                 PrefRow {
                                     icon: @image-url("icons/baseline_restore_page_24.svg");
                                     title: "Restore data from backup";
-                                    summary: "Load ruststream-backup.json";
-                                    clicked => { root.import-backup(); }
+                                    summary: "Load a backup file";
+                                    clicked => { Ext.action("backup-load", "", ""); }
                                 }
                             }
                             PrefGroup {
@@ -823,7 +864,7 @@ export component AppWindow inherits Window {
                                     title: "Local profile";
                                     summary: "Each profile has its own watch history and library";
                                     value: setting-profile;
-                                    clicked => { root.choose("profile", "Profile", [{ label: "Default", value: "Default" }, { label: "Kids", value: "Kids" }, { label: "Guest", value: "Guest" }], setting-profile); }
+                                    clicked => { Ext.action("profiles", "", ""); }
                                 }
                             }
                         }
@@ -842,10 +883,15 @@ export component AppWindow inherits Window {
                                         accepted(txt) => { if !repo-loading { root.add-repo(txt); } }
                                     }
                                     ActionButton {
-                                        label: repo-loading ? "Adding..." : "Add repository";
+                                        label: repo-loading && !plugins-refreshing ? "Adding..." : "Add repository";
                                         primary: true;
                                         enabled: !repo-loading;
                                         clicked => { root.add-repo(repo-url-input); }
+                                    }
+                                    ActionButton {
+                                        label: plugins-refreshing ? "Refreshing..." : "Refresh";
+                                        enabled: !repo-loading;
+                                        clicked => { root.refresh-plugins(); }
                                     }
                                 }
                                 for repo in added-repos : PrefRow {
@@ -864,7 +910,7 @@ export component AppWindow inherits Window {
                                     icon: @image-url("icons/ic_baseline_extension_24.svg");
                                     title: plug.name;
                                     summary: "v" + plug.version + " · " + plug.language + " · " + (plug.is_cs3 ? ".cs3" : ".wasm");
-                                    interactive: false;
+                                    clicked => { Ext.action("plugin-info", plug.internal_name, plug.url); }
                                     ActionButton {
                                         label: plug.installed ? "Uninstall" : "Install";
                                         primary: !plug.installed;
@@ -879,6 +925,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        ExtPrefs { category: settings-category; }
                     }
                 }
             }
@@ -952,11 +999,31 @@ export component AppWindow inherits Window {
                                     Pill { label: detail-provider; }
                                     Pill { label: detail-type; }
                                     if detail-year != "" : Pill { label: detail-year; }
+                                    for t in Ext.tags : Pill { label: t; }
+                                }
+                                if Ext.facts != "" : Text {
+                                    text: Ext.facts;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                }
+                                if Ext.next-airing != "" : Text {
+                                    text: Ext.next-airing;
+                                    color: Theme.ongoing;
+                                    font-size: 14px;
+                                    font-weight: 600;
                                 }
                                 Text {
-                                    text: detail-plot != "" ? detail-plot : "No synopsis available.";
+                                    text: detail-plot != "" ? detail-plot : Tr.s("No synopsis available.");
                                     color: Theme.muted;
                                     font-size: 15px;
+                                    min-width: 0px;
+                                    wrap: word-wrap;
+                                }
+                                if Ext.cast != "" : Text {
+                                    text: "Cast: " + Ext.cast;
+                                    color: Theme.muted;
+                                    font-size: 14px;
                                     min-width: 0px;
                                     wrap: word-wrap;
                                 }
@@ -966,19 +1033,24 @@ export component AppWindow inherits Window {
                                     alignment: start;
                                     if detail-episodes.length > 0 : ActionButton {
                                         icon-path: "M8 5v14l11-7z";
-                                        label: "Play";
+                                        label: Ext.resume-label;
                                         primary: true;
-                                        clicked => { root.play-episode(detail-provider, detail-episodes[0].data); }
+                                        clicked => { Ext.action("play-next", "", ""); }
                                     }
                                     ActionButton {
                                         icon-path: detail-bookmarked ? "M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z" : "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z";
-                                        label: detail-bookmarked ? "In library" : "Add to library";
-                                        clicked => { root.toggle-bookmark(); }
+                                        label: detail-bookmarked ? Ext.watch-status : "Add to library";
+                                        clicked => { Ext.action("status-menu", "", ""); }
                                     }
-                                    if detail-episodes.length > 0 : ActionButton {
-                                        icon-path: "M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z";
-                                        label: "Download";
-                                        clicked => { root.download-episode(detail-provider, detail-episodes[0].data, detail-name + ".mp4"); }
+                                    ActionButton {
+                                        icon-path: Ext.favorite ? "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" : "M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z";
+                                        label: Ext.favorite ? "Favorited" : "Favorite";
+                                        clicked => { Ext.action("favorite", "", ""); }
+                                    }
+                                    ActionButton {
+                                        icon-path: "M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z";
+                                        label: "More";
+                                        clicked => { Ext.action("detail-menu", "", ""); }
                                     }
                                 }
                             }
@@ -988,7 +1060,7 @@ export component AppWindow inherits Window {
                             spacing: 14px;
 
                             if detail-episodes.length == 0 : Text {
-                                text: "No Episodes found";
+                                text: Tr.s("No Episodes found");
                                 color: Theme.muted;
                                 font-size: 17px;
                             }
@@ -1004,6 +1076,11 @@ export component AppWindow inherits Window {
                                     name: "Episodes";
                                     label: selected-episode-range;
                                     clicked => { root.choose("episode-range", "Episodes", episode-ranges, selected-episode-range); }
+                                }
+                                if Ext.dub-choice != "" : SelectButton {
+                                    name: "Version";
+                                    label: Ext.dub-choice;
+                                    clicked => { Ext.action("dub-menu", "", ""); }
                                 }
                                 if episode-sorts.length > 0 : SelectButton {
                                     name: "Sort by";
@@ -1024,8 +1101,13 @@ export component AppWindow inherits Window {
                                     ep: ep;
                                     play => { root.play-episode(detail-provider, ep.data); }
                                     download => { root.download-episode(detail-provider, ep.data, ep.filename); }
+                                    menu => { Ext.action("ep-menu", ep.data, ep.title); }
                                 }
                             }
+                        }
+                        if recommendations.length > 0 : CardRow {
+                            data: { name: "Recommended", cards: recommendations };
+                            opened(card) => { root.open-detail(card.api_name, card.url); }
                         }
                     }
 
@@ -1071,7 +1153,7 @@ export component AppWindow inherits Window {
                                     if hero-item.year != "" : Pill { label: hero-item.year; }
                                 }
                                 if !has-hero : Text {
-                                    text: "Install an extension or select a provider to load your home feed.";
+                                    text: Tr.s("Install an extension or select a provider to load your home feed.");
                                     color: Theme.muted;
                                     font-size: 15px;
                                     wrap: word-wrap;
@@ -1084,6 +1166,10 @@ export component AppWindow inherits Window {
                                         label: "Watch now";
                                         primary: true;
                                         clicked => { root.open-detail(hero-item.api_name, hero-item.url); }
+                                    }
+                                    if Ext.random-button : ActionButton {
+                                        label: "Random";
+                                        clicked => { Ext.action("random", "", ""); }
                                     }
                                 }
                             }
@@ -1143,28 +1229,15 @@ export component AppWindow inherits Window {
                         }
 
                         // Home Carousels
-                        for row in home-rows : VerticalLayout {
+                        for row in home-rows : CardRow {
                             padding-left: 28px;
                             padding-right: 28px;
-                            spacing: 12px;
-
-                            Text {
-                                text: row.name;
-                                color: Theme.text;
-                                font-size: 20px;
-                                font-weight: 700;
-                            }
-                            ScrollView {
-                                height: 290px;
-                                HorizontalLayout {
-                                    spacing: 16px;
-                                    alignment: start;
-                                    for card in row.cards : PosterCard {
-                                        card: card;
-                                        clicked => { root.open-detail(card.api_name, card.url); }
-                                    }
-                                }
-                            }
+                            data: row;
+                            opened(card) => { root.open-detail(card.api_name, card.url); }
+                        }
+                        if Ext.more-home : HorizontalLayout {
+                            alignment: center;
+                            ActionButton { label: "Load more"; clicked => { Ext.action("home-more", "", ""); } }
                         }
                     }
 
@@ -1179,8 +1252,9 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1;
                                 height: 40px;
                                 text <=> search-query;
-                                placeholder-text: "Search movies, series, anime...";
+                                placeholder-text: Tr.s("Search movies, series, anime...");
                                 accepted(txt) => { root.run-search(txt); }
+                                edited(txt) => { Ext.action("suggest", txt, ""); }
                             }
                             ActionButton {
                                 label: "Search";
@@ -1188,14 +1262,37 @@ export component AppWindow inherits Window {
                                 clicked => { root.run-search(search-query); }
                             }
                         }
-                        if search-results.length == 0 : EmptyState {
-                            icon: @image-url("icons/ic_baseline_ondemand_video_24.svg");
-                            title: "Find something to watch";
-                            hint: "Type a title to search across all active providers.";
+                        if Ext.suggestions.length > 0 : HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            for q in Ext.suggestions : Chip { label: q; clicked => { root.run-search-now(q); } }
                         }
-                        if search-results.length > 0 : PosterGrid {
+                        if Ext.searching : Text { text: Tr.s("Searching..."); color: Theme.muted; font-size: 14px; }
+                        if search-results.length == 0 && !Ext.searching : EmptyState {
+                            icon: @image-url("icons/ic_baseline_ondemand_video_24.svg");
+                            title: Ext.searched ? "Nothing found" : "Find something to watch";
+                            hint: Ext.searched ? "Try another title, or check the filters in Settings." : "Type a title to search across all active providers.";
+                        }
+                        if search-results.length == 0 && Ext.search-history.length > 0 : PrefGroup {
+                            title: "Recent searches";
+                            for q in Ext.search-history : PrefRow {
+                                title: q;
+                                clicked => { root.run-search-now(q); }
+                                ActionButton { label: "Remove"; clicked => { Ext.action("history-remove", q, ""); } }
+                            }
+                            PrefRow { title: "Clear search history"; clicked => { Ext.action("history-clear", "", ""); } }
+                        }
+                        if search-results.length > 0 && !Ext.grouped : PosterGrid {
                             cards: search-results;
                             opened(card) => { root.open-detail(card.api_name, card.url); }
+                        }
+                        for row in Ext.grouped ? search-rows : [] : CardRow {
+                            data: row;
+                            opened(card) => { root.open-detail(card.api_name, card.url); }
+                        }
+                        if search-results.length > 0 && !Ext.searching : HorizontalLayout {
+                            alignment: center;
+                            ActionButton { label: "Load more"; clicked => { Ext.action("search-more", "", ""); } }
                         }
                     }
 
@@ -1204,16 +1301,32 @@ export component AppWindow inherits Window {
                         padding: 28px;
                         spacing: 20px;
 
-                        PageTitle { text: "Library"; }
+                        PageTitle { text: Tr.s("Library"); }
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            for cat[idx] in ["All", "Watching", "Completed", "On hold", "Dropped", "Plan to watch"] : Chip {
-                                label: cat;
-                                selected: library-filter == idx;
-                                clicked => { root.select-library-filter(idx); }
+                            for tab in Ext.library-tabs : Chip {
+                                label: tab;
+                                selected: Ext.library-tab == tab;
+                                clicked => { Ext.action("library-tab", tab, ""); }
                             }
                         }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 40px;
+                                text <=> Ext.library-query;
+                                placeholder-text: Tr.s("Search the library");
+                                edited(txt) => { Ext.action("library-query", txt, ""); }
+                            }
+                            SelectButton {
+                                name: "Sort by";
+                                label: Ext.library-sort;
+                                clicked => { Ext.action("library-sort-menu", "", ""); }
+                            }
+                        }
+                        if Ext.library-loading : Text { text: Tr.s("Loading the list..."); color: Theme.muted; font-size: 14px; }
                         if bookmarks.length == 0 : EmptyState {
                             icon: @image-url("icons/ic_baseline_bookmark_border_24.svg");
                             title: "Nothing here yet";
@@ -1230,19 +1343,21 @@ export component AppWindow inherits Window {
                         padding: 28px;
                         spacing: 20px;
 
-                        PageTitle { text: "Downloads"; }
-                        if downloads.length == 0 : EmptyState {
+                        PageTitle { text: Tr.s("Downloads"); }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            ActionButton { label: "Open address"; clicked => { Ext.action("open-url", "", ""); } }
+                            ActionButton { label: "Open video file"; clicked => { Ext.action("open-file", "", ""); } }
+                            ActionButton { label: "Show folder"; clicked => { Ext.action("dl-folder", "", ""); } }
+                        }
+                        if Ext.downloads.length == 0 : EmptyState {
                             icon: @image-url("icons/ic_baseline_download_24.svg");
                             title: "No downloads";
                             hint: "Use Download on a title's page to save it here.";
                         }
-                        if downloads.length > 0 : PrefGroup {
-                            for d in downloads : PrefRow {
-                                icon: @image-url("icons/ic_baseline_download_24.svg");
-                                title: d.name;
-                                summary: d.status;
-                                interactive: false;
-                            }
+                        if Ext.downloads.length > 0 : PrefGroup {
+                            for d in Ext.downloads : DownloadCard { job: d; }
                         }
                     }
                 }
@@ -1256,7 +1371,7 @@ export component AppWindow inherits Window {
         card-width: 520px;
 
         Text {
-            text: "Choose your theme and defaults. You can add extension repositories anytime in Settings.";
+            text: Tr.s("Choose your theme and defaults. You can add extension repositories anytime in Settings.");
             color: Theme.muted;
             font-size: 14px;
             wrap: word-wrap;
@@ -1359,6 +1474,13 @@ export component AppWindow inherits Window {
         }
     }
 
+    if player-active && Ext.pip : PipOverlay {
+        playing: player-playing;
+        toggle-play => { root.player-toggle-play(); }
+    }
+
+    ExtDialogs { }
+
     if sources-loading : Modal {
         title: "Loading links...";
         card-width: 360px;
@@ -1457,7 +1579,7 @@ export component AppWindow inherits Window {
     }
 
     // Over the video it comes and goes with the player controls.
-    if !root.full-screen && (splash-active || !player-active || (player-controls-visible && !player-locked && !player-episodes-open)) : TitleBar {
+    if !root.full-screen && !Ext.pip && (splash-active || !player-active || (player-controls-visible && !player-locked && !player-episodes-open)) : TitleBar {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -1466,7 +1588,7 @@ export component AppWindow inherits Window {
         drag-inset: player-active ? 80px : 0px; // the player's back button
         minimize => { root.minimize-window(); }
         toggle-maximize => { root.maximized = !root.maximized; }
-        close => { root.close(); }
+        close => { Ext.action("close", "", ""); }
         pointer-moved => { if player-active { root.player-user-interaction(); } }
     }
     }

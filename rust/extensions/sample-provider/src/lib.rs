@@ -64,7 +64,9 @@ impl Provider for SampleWasmProvider {
                 name: Some("Full Movie (1080p)".into()),
                 season: Some(1),
                 episode: Some(1),
+                ..Default::default()
             }],
+            ..Default::default()
         })
     }
 

@@ -1,0 +1,210 @@
+import { ScrollView, LineEdit } from "std-widgets.slint";
+import { ChoiceRow } from "player.slint";
+import { Theme, Modal, ActionButton, PrefGroup, PrefRow, Press } from "widgets.slint";
+import { Ext, Tr, MenuItem, DownloadRow } from "ext.slint";
+
+component MenuDialog inherits Modal {
+    title: Ext.menu-title;
+    card-width: 460px;
+    dismissed => { Ext.menu-key = ""; }
+
+    ScrollView {
+        height: Math.min(list.preferred-height, root.height - 230px);
+        content-width: self.visible-width;
+        list := VerticalLayout {
+            alignment: start;
+            spacing: 4px;
+            padding-right: 12px;
+            for item in Ext.menu-items : ChoiceRow {
+                fg: Theme.text;
+                fg-muted: Theme.muted;
+                label: item.label;
+                detail: item.detail;
+                selected: item.checked;
+                clicked => {
+                    let key = Ext.menu-key;
+                    if !Ext.menu-multi { Ext.menu-key = ""; }
+                    Ext.action(key, item.value, "");
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        ActionButton {
+            label: Ext.menu-multi ? "Done" : "Cancel";
+            clicked => { Ext.menu-key = ""; }
+        }
+    }
+}
+
+component PromptDialog inherits Modal {
+    title: Ext.prompt-title;
+    dismissed => { Ext.prompt-key = ""; }
+
+    function submit() {
+        let key = Ext.prompt-key;
+        let first = Ext.prompt-text;
+        let second = Ext.prompt-text2;
+        Ext.prompt-key = "";
+        Ext.prompt-text = "";
+        Ext.prompt-text2 = "";
+        Ext.action(key, first, second);
+    }
+
+    if Ext.prompt-hint != "" : Text {
+        text: Tr.s(Ext.prompt-hint);
+        color: Theme.muted;
+        font-size: 14px;
+        wrap: word-wrap;
+    }
+    VerticalLayout {
+        spacing: 6px;
+        Text { text: Tr.s(Ext.prompt-label); color: Theme.muted; font-size: 13px; }
+        first := LineEdit {
+            height: 40px;
+            text <=> Ext.prompt-text;
+            accessible-label: Ext.prompt-label;
+            input-type: Ext.prompt-secret && Ext.prompt-label2 == "" ? InputType.password : InputType.text;
+            accepted => { root.submit(); }
+            init => { self.focus(); }
+        }
+    }
+    if Ext.prompt-label2 != "" : VerticalLayout {
+        spacing: 6px;
+        Text { text: Tr.s(Ext.prompt-label2); color: Theme.muted; font-size: 13px; }
+        LineEdit {
+            height: 40px;
+            text <=> Ext.prompt-text2;
+            accessible-label: Ext.prompt-label2;
+            input-type: Ext.prompt-secret ? InputType.password : InputType.text;
+            accepted => { root.submit(); }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        ActionButton { label: "OK"; primary: true; clicked => { root.submit(); } }
+        ActionButton { label: "Cancel"; clicked => { Ext.prompt-key = ""; Ext.prompt-text = ""; Ext.prompt-text2 = ""; } }
+    }
+}
+
+component InfoDialog inherits Modal {
+    title: Ext.info-title;
+    card-width: 640px;
+    dismissed => { Ext.info-title = ""; }
+
+    ScrollView {
+        height: Math.min(body.preferred-height, root.height - 230px);
+        content-width: self.visible-width;
+        body := Text {
+            width: parent.visible-width - 12px;
+            text: Ext.info-text;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        ActionButton { label: "Copy"; clicked => { Ext.action("copy", Ext.info-text, ""); } }
+        ActionButton { label: "Close"; clicked => { Ext.info-title = ""; } }
+    }
+}
+
+export component ExtDialogs inherits Rectangle {
+    if Ext.menu-key != "" : MenuDialog { }
+    if Ext.prompt-key != "" : PromptDialog { }
+    if Ext.info-title != "" : InfoDialog { }
+}
+
+export component ExtPrefs inherits VerticalLayout {
+    in property <int> category;
+    for section in Ext.prefs : VerticalLayout {
+        // Sections of other categories stay as empty items, so the gap belongs to the shown ones.
+        padding-bottom: section.category == category ? 24px : 0px;
+        if section.category == category : PrefGroup {
+            title: section.title;
+            for row in section.rows : PrefRow {
+                title: row.title;
+                summary: row.summary;
+                value: row.value;
+                interactive: row.kind != 2;
+                checkable: row.kind == 1;
+                checked: row.checked;
+                clicked => { Ext.action("pref", row.key, ""); }
+            }
+        }
+    }
+}
+
+export component DownloadCard inherits Rectangle {
+    in property <DownloadRow> job;
+    border-radius: 8px;
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 5px;
+            Text { text: job.name; color: Theme.text; font-size: 15px; font-weight: 600; min-width: 0px; wrap: word-wrap; }
+            Text { text: job.status; color: Theme.muted; font-size: 13px; min-width: 0px; wrap: word-wrap; }
+            if job.state != 2 : Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.selected;
+                clip: true;
+                Rectangle { x: 0px; width: parent.width * job.progress; background: Theme.primary; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            HorizontalLayout {
+                spacing: 8px;
+                if job.state == 2 : ActionButton { label: "Play"; primary: true; clicked => { Ext.action("dl-play", job.id, ""); } }
+                if job.state == 0 : ActionButton { label: "Pause"; clicked => { Ext.action("dl-pause", job.id, ""); } }
+                if job.state == 1 : ActionButton { label: "Resume"; clicked => { Ext.action("dl-resume", job.id, ""); } }
+                ActionButton { label: "Delete"; clicked => { Ext.action("dl-delete", job.id, job.name); } }
+            }
+        }
+    }
+}
+
+component PipButton inherits Rectangle {
+    in property <string> label;
+    out property <bool> hovered: ta.has-hover || ta.focused;
+    callback clicked();
+    border-radius: 8px;
+    background: #111111d9;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text { text: Tr.s(label); color: #ffffff; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+    }
+    ta := Press { name: label; ring-radius: 8px; ring-color: #ffffff; clicked => { root.clicked(); } }
+}
+
+// What is left of the controls in the small window: drag to move, play, and back to full size.
+export component PipOverlay inherits Rectangle {
+    in property <bool> playing;
+    callback toggle-play();
+    WindowMoveArea {
+        area := TouchArea {
+            double-clicked => { Ext.action("pip", "", ""); }
+        }
+    }
+    HorizontalLayout {
+        x: 8px;
+        y: 8px;
+        width: self.preferred-width;
+        height: 40px;
+        spacing: 8px;
+        opacity: area.has-hover || play.hovered || back.hovered ? 1 : 0;
+        animate opacity { duration: 150ms; }
+        play := PipButton { label: playing ? "Pause" : "Play"; clicked => { root.toggle-play(); } }
+        back := PipButton { label: "Full size"; clicked => { Ext.action("pip", "", ""); } }
+    }
+}
